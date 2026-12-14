@@ -39,7 +39,7 @@
 library(googlesheets4)
 
 # ------------------------------------------------------------------ settings
-SS_ID          <- "1h31AeNDP_L2p1t-sw0i3RekV3RmzaBr8YV73ZtWLufw"
+SS_ID          <- "xxxSheetIDHEerexxx"
 WRITE_TO_SHEET <- TRUE                 # FALSE = just print results, don't touch the sheet
 ROTA_SHEET     <- "rota_output"        # only columns A:G are rewritten
 SUMMARY_SHEET  <- "fairness_summary"   # new sheet, created if missing
