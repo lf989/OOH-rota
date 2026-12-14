@@ -5,5 +5,18 @@ How to run the tests: docs/TESTING.md. History and design decisions: docs/CHANGE
 
 The scripts end in .gs.txt because some tools will not read .gs files. They are plain Apps Script (JavaScript): paste the contents
 into a file of the same name (without .txt) in the spreadsheet's Apps Script project.
-data/ has a complete example workbook (generic_rota_111226_v3_3_scrambled_leave.xlsx, fictional names, anonymised) and its inputs as JSON for the tests. To try the scripts, import the workbook into Google Sheets and add the scripts.
+data/ has a complete example workbook (generic_rota_111226_v3_3_scrambled_leave.xlsx) and its inputs as JSON for the tests. To try the scripts, import the workbook into Google Sheets and add the scripts.
 other_variables_updated.xlsx holds the settings sheet and its guide. legacy/ is the old R version (frozen, not maintained).
+
+How to actually get started if you're new to googlesheets/apps script
+The scripts are all designed to work with google sheets. 
+They won't work in excel (although I've no doubt they can be easily re-written to VBA using an AI model of your choice). 
+Use the exact layout supplied with generic_rota_111226_v3_3.xlsx or simply upload this to your googledrive and convert to google sheets. 
+The scripts will then need to be pasted into apps script (extensions > apps script). 
+Create separate files for each script here, paste in the javascript supplied (all the .gs.txt files), then run the onOpen function from the apps script window to install all the main functions into a googlesheets menu. 
+This will be called rota. Save and exit the apps script window, which you shouldn't need to open again unless code edits are needed. 
+You will now be able to run all the functions from the "rota" menu - added within a few seconds of the page loading (refresh if it doesn't appear).
+
+The documentation and file structure here has been designed so that you can easily use an AI model (eg. co-pilot) to maintain the code and troubleshoot. 
+Recommend uplaoding all the files here to provide a full overview of how it works before accepting any advice on edits, etc. 
+If you get some unexpected results, the AI will be able to explain fully why, but not accurately unless you upload all the documentation
