@@ -1,0 +1,145 @@
+/**
+ * Leave-conflict highlighter - separate from the rota generator (rota.gs).
+ *
+ * Colours names in the nights / weekends / twilights columns of the rota sheet:
+ *   RED    - the person has leave requested (a 1 in variable_availability) on that date: a real conflict
+ *   AMBER  - the person asked to be off but it is only a preference (a value between 0 and 1, e.g. 0.5)
+ * and turns the colour back to black when the conflict goes away. If a cell has both, red wins.
+ * Cells it did not colour are left alone.
+ *
+ * Setup (once): paste into its own file in the same Apps Script project, run
+ * installLeaveCheckTrigger() from the editor and approve the authorisation prompt.
+ * After that it runs on every sheet change (typing in the rota, or in variable_availability).
+ * You can also run highlightLeaveConflicts() by hand at any time.
+ *
+ * Note: Apps Script does not fire triggers for changes made by other scripts, so after
+ * "Rota > Generate rota" has written a fresh rota, run highlightLeaveConflicts() (or edit any cell).
+ *
+ * Every name here is prefixed "leaveCheck" so it cannot clash with rota.gs, and there is no onOpen.
+ * To add a menu item, put this inside your existing onOpen():
+ *     .addItem('Highlight leave conflicts', 'highlightLeaveConflicts')
+ */
+
+var LEAVECHECK_ROTA_SHEET = 'rota_output';
+var LEAVECHECK_LEAVE_SHEET = 'variable_availability';
+var LEAVECHECK_SHIFT_HEADERS = ['nights', 'weekends', 'twilights', 'DOC'];
+var LEAVECHECK_RED = '#ff0000';
+var LEAVECHECK_AMBER = '#ff9900';
+var LEAVECHECK_BLACK = '#000000';
+
+// ------------------------------------------------------------------ entry points
+function highlightLeaveConflicts() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var res = leaveCheckApply_(ss);
+  Logger.log(res.hard + ' leave conflict(s) in red, ' + res.soft + ' prefer-off day(s) in amber');
+  var msg = (res.hard === 0 ? 'No leave conflicts.' : res.hard + ' leave conflict(s) shown in red.') + (res.soft ? ' ' + res.soft + ' prefer-off day(s) shown in amber.' : '');
+  try { ss.toast(msg, 'Leave check', 5); } catch (e) { /* no UI in some trigger contexts */ }
+}
+
+function leaveCheckOnChange(e) {
+  if (e && e.changeType === 'FORMAT') return;          // our own and manual colour changes need no re-check
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(5000)) return;                     // another check is already running
+  try { leaveCheckApply_(SpreadsheetApp.getActiveSpreadsheet()); } finally { lock.releaseLock(); }
+}
+
+function installLeaveCheckTrigger() {
+  removeLeaveCheckTrigger();
+  ScriptApp.newTrigger('leaveCheckOnChange').forSpreadsheet(SpreadsheetApp.getActiveSpreadsheet()).onChange().create();
+  highlightLeaveConflicts();
+}
+
+function removeLeaveCheckTrigger() {
+  ScriptApp.getProjectTriggers().forEach(function (t) {
+    if (t.getHandlerFunction() === 'leaveCheckOnChange') ScriptApp.deleteTrigger(t);
+  });
+}
+
+// ------------------------------------------------------------------ sheet work
+function leaveCheckApply_(ss) {
+  var sheet = ss.getSheetByName(LEAVECHECK_ROTA_SHEET);
+  if (!sheet) throw new Error('Could not find the sheet "' + LEAVECHECK_ROTA_SHEET + '"');
+  var leaveSheet = ss.getSheetByName(LEAVECHECK_LEAVE_SHEET);
+  if (!leaveSheet) throw new Error('Could not find the sheet "' + LEAVECHECK_LEAVE_SHEET + '"');
+  var lastRow = sheet.getLastRow();
+  if (lastRow < 2) return { hard: 0, soft: 0 };
+  var n = lastRow - 1;
+  var tz = ss.getSpreadsheetTimeZone();
+
+  var header = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0].map(function (h) { return String(h).trim().toLowerCase(); });
+  var dateCol = header.indexOf('date') + 1 || 1;
+  var dates = sheet.getRange(2, dateCol, n, 1).getValues().map(function (r) { return r[0]; });
+  var leaveMap = leaveCheckBuildLeaveMap_(leaveSheet.getDataRange().getValues(), tz);
+
+  var hard = 0, soft = 0;
+  LEAVECHECK_SHIFT_HEADERS.forEach(function (h) {
+    var col = header.indexOf(h) + 1;
+    if (!col) return;
+    var range = sheet.getRange(2, col, n, 1);
+    var cells = range.getValues().map(function (r) { return r[0]; });
+    var colors = range.getFontColors();
+    var flags = leaveCheckFlagConflicts_(dates, cells, leaveMap, tz);
+    var changed = false;
+    for (var i = 0; i < n; i++) {
+      var cur = String(colors[i][0] || '').toLowerCase();
+      if (flags[i] === 2) {
+        hard++;
+        if (cur !== LEAVECHECK_RED) { colors[i][0] = LEAVECHECK_RED; changed = true; }
+      } else if (flags[i] === 1) {
+        soft++;
+        if (cur !== LEAVECHECK_AMBER) { colors[i][0] = LEAVECHECK_AMBER; changed = true; }
+      } else if (cur === LEAVECHECK_RED || cur === LEAVECHECK_AMBER) {   // only undo colour that this check (or a manual red/amber) put there
+        colors[i][0] = LEAVECHECK_BLACK; changed = true;
+      }
+    }
+    if (changed) range.setFontColors(colors);
+  });
+  return { hard: hard, soft: soft };
+}
+
+// ------------------------------------------------------------------ matching logic (no Sheets calls, testable)
+function leaveCheckDayStr_(v, tz) {
+  if (v instanceof Date) {
+    if (typeof Utilities !== 'undefined') return Utilities.formatDate(v, tz, 'yyyy-MM-dd');
+    return v.toISOString().slice(0, 10);
+  }
+  if (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}/.test(v)) return v.slice(0, 10);
+  return '';
+}
+
+// leaveValues = variable_availability.getDataRange().getValues(); returns { 'yyyy-MM-dd': { name: 2 | 1 } }
+// 2 = leave (value 1 or more), 1 = prefer off (a value between 0 and 1)
+function leaveCheckBuildLeaveMap_(leaveValues, tz) {
+  var header = leaveValues[0].map(function (h) { return String(h).trim(); });
+  var dateIdx = header.indexOf('date'); if (dateIdx < 0) dateIdx = 0;
+  var map = {};
+  for (var r = 1; r < leaveValues.length; r++) {
+    var ds = leaveCheckDayStr_(leaveValues[r][dateIdx], tz);
+    if (!ds) continue;
+    var o = {};
+    for (var j = 0; j < header.length; j++) {
+      if (j === dateIdx || !header[j]) continue;
+      var v = Number(leaveValues[r][j]);
+      if (v >= 1) o[header[j]] = 2; else if (v > 0) o[header[j]] = 1;
+    }
+    map[ds] = o;
+  }
+  return map;
+}
+
+// dates / cells are parallel arrays for one shift column; returns 0 = fine, 1 = someone named prefers to be off, 2 = someone named is on leave
+function leaveCheckFlagConflicts_(dates, cells, leaveMap, tz) {
+  return cells.map(function (cell, i) {
+    var text = String(cell === null || cell === undefined ? '' : cell).trim();
+    if (text === '') return 0;
+    var onLeave = leaveMap[leaveCheckDayStr_(dates[i], tz)];
+    if (!onLeave) return 0;
+    var level = 0;
+    text.split(/[,;\n]+/).forEach(function (nm) { nm = nm.trim(); if (nm !== '' && onLeave[nm] > level) level = onLeave[nm]; });
+    return level;
+  });
+}
+
+if (typeof module !== 'undefined') {
+  module.exports = { leaveCheckBuildLeaveMap_: leaveCheckBuildLeaveMap_, leaveCheckFlagConflicts_: leaveCheckFlagConflicts_ };
+}

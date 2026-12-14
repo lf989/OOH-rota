@@ -1,0 +1,190 @@
+/**
+ * refresh_zeros.gs - rewrites the zero (rest-day) column of rota_output as cell references.
+ *
+ * Run refreshZeros() by hand from the script editor or from a menu. It does not re-run the rota: it reads rota_output as it is NOW
+ * (including any names you have typed over by hand), works out the rest days each person needs, and writes the zero column again.
+ *
+ * For every person on nights or weekend days it looks at their piece of the block (a run of consecutive days, so a split block gives
+ * each person their own piece) and applies the rest-day pattern from other_variables (block_zero_pre / block_zero_post in the block_*
+ * table; the older zero_pattern columns are used if those are blank):
+ *   - days BEFORE the piece point at the first day's cell of the piece
+ *   - days AFTER the piece point at the last day's cell of the piece
+ * so a zero cell shows e.g.  =D97&", "&E97  (the nights and weekend-day cells that cause the rests). Weekend nights follow the engine's rule:
+ * a piece that does not run to the end of the Fri-Sun block only gets the first post day.
+ * If the same person has a weekday-night piece ending Thursday and a weekend-night piece starting on the Friday after it, the two are one run and
+ * get the nights_joined pattern (block_name nights_joined in the block table; block_zero_pre 'off' switches this off): rest before the run's first
+ * night and after its last night.
+ * Someone with two reasons on one day appears once, pointing at the nearer shift. People are listed in fixed_availability order.
+ *
+ * Needs on the rota_output sheet: a DOTW column, the nights and / or weekends column(s) and a zero column (the zero column must already exist,
+ * i.e. 'zero' listed in shift_types_to_include). Column headings are matched ignoring a trailing (LIVE) / (reference only) tag; if you renamed
+ * the output headings with shift_output_column, those names are used.
+ * Public holidays, requests and DOC are not involved. Only the zero column (rows 2 down) is written.
+ */
+
+var RZ_ROTA = 'rota_output';
+var RZ_FIXED = 'fixed_availability';
+var RZ_OTHER = 'other_variables';
+
+// ------------------------------------------------------------------ entry point
+function refreshZeros() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var rs = ss.getSheetByName(RZ_ROTA), fs = ss.getSheetByName(RZ_FIXED), os = ss.getSheetByName(RZ_OTHER);
+  if (!rs || !fs || !os) throw new Error('refresh_zeros needs the sheets ' + RZ_ROTA + ', ' + RZ_FIXED + ' and ' + RZ_OTHER);
+  var rota = rs.getDataRange().getValues();
+  var plan = rzPlan_(rota, fs.getDataRange().getValues(), os.getDataRange().getValues());
+  var n = rota.length - 1;
+  if (n < 1) throw new Error(RZ_ROTA + ' has no rows');
+  rs.getRange(2, plan.zeroCol + 1, n, 1).clearContent();
+  rs.getRange(2, plan.zeroCol + 1, n, 1).setFormulas(plan.formulas.map(function (f) { return [f]; }));
+  var msg = 'Zero column refreshed: ' + plan.withEntries + ' rest-day cells written for ' + plan.pieces + ' pieces of nights / weekend days.' +
+            (plan.notes.length ? '\n' + plan.notes.join('\n') : '');
+  Logger.log(msg);
+  try { ss.toast(msg.split('\n')[0], 'refresh_zeros', 6); } catch (e) { /* no UI in some trigger contexts */ }
+}
+
+// ------------------------------------------------------------------ pure planning (no spreadsheet calls)
+function rzTag_(h) { return String(h === null || h === undefined ? '' : h).replace(/\s*\((LIVE|reference only)\)\s*$/i, '').trim(); }
+function rzCol_(i) { var t = ''; i++; while (i > 0) { var r = (i - 1) % 26; t = String.fromCharCode(65 + r) + t; i = Math.floor((i - 1) / 26); } return t; }
+function rzBlank_(v) { return v === '' || v === null || v === undefined || (typeof v === 'number' && isNaN(v)); }
+function rzNums_(x) {
+  if (rzBlank_(x)) return [];
+  var t = String(x).trim();
+  if (t === '' || t.toUpperCase() === 'NA') return [];
+  return t.split(/[,;]/).map(function (a) { return Math.round(Number(a.trim())); }).filter(function (a) { return !isNaN(a); });
+}
+
+function rzPlan_(rota, fixed, other) {
+  var notes = [];
+  // ---- other_variables: rest-day patterns and output headings
+  var oh = other[0].map(rzTag_), oc = {};
+  oh.forEach(function (h, j) { if (h !== '' && !oc.hasOwnProperty(h)) oc[h] = j; });
+  var col = function (name) { return oc[name] === undefined ? [] : other.slice(1).map(function (r) { return r[oc[name]]; }); };
+  var zero = {};
+  var bn = col('block_name'), bpre = col('block_zero_pre'), bpost = col('block_zero_post');
+  var keyOf = { weekend_days: 'weekends', nights_weekend: 'nights_weekend', nights_weekday: 'nights_weekday' };
+  var joined = null;                                                       // nights_joined: rest days for a run of nights over Thursday -> Friday (null = off)
+  bn.forEach(function (b, i) {
+    if (String(b).trim() === 'nights_joined') {
+      if (String(bpre[i]).trim().toLowerCase() !== 'off') joined = { pre: rzNums_(bpre[i]), post: rzNums_(bpost[i]) };
+      return;
+    }
+    var k = keyOf[String(b).trim()];
+    if (k) zero[k] = { pre: rzBlank_(bpre[i]) ? null : rzNums_(bpre[i]), post: rzBlank_(bpost[i]) ? null : rzNums_(bpost[i]) };
+  });
+  var zl = col('zero_pattern_labs'), zpre = col('zero_pattern_pre'), zpost = col('zero_pattern_post');
+  zl.forEach(function (l, i) {                                           // older layout fills anything the block table leaves blank
+    var k = String(l).trim();
+    if (['nights_weekend', 'nights_weekday', 'weekends'].indexOf(k) < 0) return;
+    var z = zero[k] || (zero[k] = { pre: null, post: null });
+    if (z.pre === null) z.pre = rzNums_(zpre[i]);
+    if (z.post === null) z.post = rzNums_(zpost[i]);
+  });
+  ['nights_weekend', 'nights_weekday', 'weekends'].forEach(function (k) {
+    if (!zero[k]) throw new Error('other_variables: no rest-day pattern for "' + k + '" (fill block_zero_pre / block_zero_post in the block_* table)');
+    if (zero[k].pre === null) zero[k].pre = [];
+    if (zero[k].post === null) zero[k].post = [];
+  });
+  var outName = { nights: 'nights', weekends: 'weekends', zero: 'zero' };
+  var st = col('shift_type'), so = col('shift_output_column');
+  st.forEach(function (t, i) { var k = String(t).trim().toLowerCase(); if (outName[k] !== undefined && !rzBlank_(so[i])) outName[k] = String(so[i]).trim(); });
+
+  // ---- rota_output columns
+  var rh = rota[0].map(rzTag_), rc = {};
+  rh.forEach(function (h, j) { if (h !== '' && !rc.hasOwnProperty(h)) rc[h] = j; });
+  var cNights = rc[outName.nights], cWk = rc[outName.weekends], cZero = rc[outName.zero], cDotw = rc['DOTW'], cDate = rc['date'];
+  if (cZero === undefined) throw new Error(RZ_ROTA + ' has no "' + outName.zero + '" column - add zero to shift_types_to_include and re-run the rota first');
+  if (cNights === undefined && cWk === undefined) throw new Error(RZ_ROTA + ' has neither a nights nor a weekends column, so there are no rest days to work out');
+
+  // ---- staff order from fixed_availability (the engine lists people in this order)
+  var fh = fixed[0].map(rzTag_), fcol = fh.indexOf('staff_name'), order = {};
+  if (fcol < 0) throw new Error(RZ_FIXED + ' needs a staff_name column');
+  for (var f = 1, q = 0; f < fixed.length; f++) { var nm = String(fixed[f][fcol]).trim(); if (nm !== '' && order[nm] === undefined) order[nm] = q++; }
+  // after the FY2 changeover the rota shows "<fy2_new_label> 1", "... 2" for the FY2 rows in order: they sit where that FY2 sits in the staff list
+  var gcol = fh.indexOf('grade'), newLabel = 'new_FY2', ohd = other && other[0] ? other[0].map(rzTag_) : [], rnC = ohd.indexOf('rule_name'), rvC = ohd.indexOf('rule_value');
+  if (rnC >= 0 && rvC >= 0) for (var ro = 1; ro < other.length; ro++) if (String(other[ro][rnC]).trim() === 'fy2_new_label') newLabel = String(other[ro][rvC]).trim();
+  if (gcol >= 0 && newLabel !== '') for (var f2 = 1, k2 = 0; f2 < fixed.length; f2++) if (String(fixed[f2][gcol]).trim() === 'FY2') { var o2 = order[String(fixed[f2][fcol]).trim()]; order[newLabel + ' ' + (++k2)] = o2; }
+
+  // ---- day of week per row (1 = Mon .. 7 = Sun) and the names on each shift
+  var days = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'], N = rota.length - 1, dow = [0], nights = [''], wkd = [''];
+  for (var i = 1; i <= N; i++) {
+    var dw = 0, row = rota[i];
+    if (cDotw !== undefined) { var k = days.indexOf(String(row[cDotw]).trim().toLowerCase().slice(0, 3)); dw = k < 0 ? 0 : k + 1; }
+    if (!dw && cDate !== undefined && row[cDate] instanceof Date) dw = row[cDate].getDay() === 0 ? 7 : row[cDate].getDay();
+    if (!dw) throw new Error(RZ_ROTA + ' row ' + (i + 1) + ': cannot tell the day of the week (needs a DOTW column)');
+    dow.push(dw);
+    var nv = cNights === undefined ? '' : String(row[cNights]).trim(), wv = cWk === undefined ? '' : String(row[cWk]).trim();
+    nights.push(nv.toLowerCase() === 'sister rota' ? '' : nv);
+    wkd.push(wv);
+  }
+
+  // ---- blocks -> pieces -> rest days
+  var cause = {};                                                          // 'day:name' -> { dist, ref }
+  var pieceList = [];
+  var addRest = function (name, colIdx, first, last, pre, post) {          // pre days count back from 'first', post days forward from 'last'
+    var zs = [];
+    pre.forEach(function (n) { zs.push(first - n); });
+    post.forEach(function (n) { zs.push(last + n); });
+    zs.forEach(function (z) {
+      if (z < 1 || z > N) return;
+      var c = z < first ? first : (z > last ? last : (z - first <= last - z ? first : last));
+      var key = z + ':' + name, dist = Math.abs(z - c);
+      if (!cause[key] || dist < cause[key].dist) cause[key] = { dist: dist, ref: rzCol_(colIdx) + (c + 1) };
+    });
+  };
+  var walk = function (names, colIdx, kindOf, inGroup) {
+    if (colIdx === undefined) return;
+    var d = 1;
+    while (d <= N) {
+      if (!inGroup(dow[d])) { d++; continue; }
+      var kind = kindOf(dow[d]), end = d;
+      while (end < N && inGroup(dow[end + 1]) && kindOf(dow[end + 1]) === kind) end++;   // a block ends where the kind changes (Thu to Fri, Sun to Mon)
+      var s0 = d;
+      while (s0 <= end) {                                                  // consecutive days with the same name = one piece
+        var e = s0;
+        while (e < end && names[e + 1] === names[s0]) e++;
+        if (names[s0] !== '') pieceList.push({ kind: kind, first: s0, last: e, blockLast: end, name: names[s0], col: colIdx });
+        s0 = e + 1;
+      }
+      d = end + 1;
+    }
+  };
+  walk(nights, cNights, function (w) { return w <= 4 ? 'wd_nights' : 'wk_nights'; }, function (w) { return true; });
+  walk(wkd, cWk, function () { return 'wk_days'; }, function (w) { return w >= 6; });
+  var pieces = pieceList.length, usedAsJoin = {};
+  if (joined) pieceList.forEach(function (p1, i1) {                        // a Thursday piece followed by the same person's Friday piece is one run
+    if (p1.kind !== 'wd_nights' || dow[p1.last] !== 4) return;
+    pieceList.forEach(function (p2, i2) {
+      if (p2.kind === 'wk_nights' && p2.first === p1.last + 1 && p2.name === p1.name && !usedAsJoin[i1] && !usedAsJoin[i2]) {
+        usedAsJoin[i1] = usedAsJoin[i2] = true;
+        addRest(p1.name, p1.col, p1.first, p1.last, joined.pre, []);
+        addRest(p2.name, p2.col, p2.first, p2.last, [], p2.last === p2.blockLast ? joined.post : joined.post.slice(0, 1));
+      }
+    });
+  });
+  pieceList.forEach(function (pc, ip) {
+    if (usedAsJoin[ip]) return;
+    var zp = pc.kind === 'wk_nights' ? zero.nights_weekend : (pc.kind === 'wd_nights' ? zero.nights_weekday : zero.weekends);
+    addRest(pc.name, pc.col, pc.first, pc.last, zp.pre, (pc.kind === 'wk_nights' && pc.last !== pc.blockLast) ? zp.post.slice(0, 1) : zp.post);
+  });
+
+  // ---- one formula per row
+  var formulas = [], withEntries = 0, unknown = {};
+  for (var d2 = 1; d2 <= N; d2++) {
+    var items = [];
+    Object.keys(cause).forEach(function (key) {
+      var p = key.indexOf(':');
+      if (Number(key.slice(0, p)) !== d2) return;
+      var name = key.slice(p + 1);
+      if (order[name] === undefined) unknown[name] = true;
+      items.push({ name: name, ord: order[name] === undefined ? 1e6 : order[name], ref: cause[key].ref });
+    });
+    items.sort(function (a, b) { return (a.ord - b.ord) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0); });
+    if (items.length) withEntries++;
+    formulas.push(items.length ? '=' + items.map(function (x) { return x.ref; }).join('&", "&') : '');
+  }
+  Object.keys(unknown).forEach(function (n) { notes.push('"' + n + '" is not in ' + RZ_FIXED + ' (listed after the others).'); });
+  return { zeroCol: cZero, formulas: formulas, withEntries: withEntries, pieces: pieces, notes: notes };
+}
+
+if (typeof module !== 'undefined') module.exports = { rzPlan_: rzPlan_, rzCol_: rzCol_ };

@@ -1,0 +1,9 @@
+Trainee out-of-hours rota - Google Apps Script project
+
+Start with docs/README.md (what each file is), then docs/ARCHITECTURE.md. Rules the engine must not break: docs/ENGINE_RULES.md.
+How to run the tests: docs/TESTING.md. History and design decisions: docs/CHANGELOG.md.
+
+The scripts end in .gs.txt because some tools will not read .gs files. They are plain Apps Script (JavaScript): paste the contents
+into a file of the same name (without .txt) in the spreadsheet's Apps Script project.
+data/ has a complete example workbook (generic_rota_111226_v3_3_scrambled_leave.xlsx, fictional names, anonymised) and its inputs as JSON for the tests. To try the scripts, import the workbook into Google Sheets and add the scripts.
+other_variables_updated.xlsx holds the settings sheet and its guide. legacy/ is the old R version (frozen, not maintained).

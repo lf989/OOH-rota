@@ -1,0 +1,1608 @@
+/**
+ * Trainee out-of-hours rota generator - Google Apps Script version (v8)
+ * New to this code? Start with docs/README.md and docs/ARCHITECTURE.md; rules the engine must not break are in docs/ENGINE_RULES.md; tests are in docs/tests.
+ * Port of rota_all_v2026_3.R plus day-on-call (DOC), nested rotas, positive work requests, soft 'prefer off' preferences and a
+ * setting for which wins when a request and leave fall on the same day. Paste into Extensions > Apps Script, save, reload the sheet,
+ * then use the new "Rota" menu > "Generate rota".
+ *
+ * Reads:   fixed_availability, variable_availability, other_variables   (same layout as the R version)
+ *          variable_availability: 1 = leave (hard rule); a fraction between 0 and 1, e.g. 0.5 = would rather be off
+ *          (soft: never blocks anyone, just costs weight_preferences per day worked, in proportion to the value)
+ *          positive_work_requests (optional; same layout as rota_output - names in the nights / weekends /
+ *          twilights columns on a date are requests to WORK that shift)
+ * Writes:  rota_output (date, DOTW, day_num, then one column per shift type listed in shift_types_to_include: nights, weekends, twilights, DOC, zero) and fairness_summary
+ *
+ * How it works
+ *   1. The rota is a set of "units": a run of nights, a weekend-day shift, one twilight.
+ *   2. A greedy first draft is made (most constrained shifts first), then improved by simulated
+ *      annealing (reassign / swap / re-split a block) against a fairness cost, with a repair step
+ *      that fills any shift left empty by bumping and re-homing blocking shifts.
+ *   3. Fairness cost, in priority order: hours per WTE; weekends per WTE (days + nights combined);
+ *      each shift type per WTE (nights, weekend days, twilights).
+ *   4. Hard rules are re-checked independently and any problems are reported.
+ *   5. Positive work requests: checked first against the same static rules (leave, grade, limits...), then
+ *      placed in the first draft, then rewarded in the cost (weight_requests) so the search keeps them and
+ *      will split a block to fit one in. Requests never override a hard rule; every request is reported as
+ *      honoured / not honoured with a reason in fairness_summary.
+ *   7. When someone asks to work a shift on a day they also have leave, setting leave_vs_request decides:
+ *      'leave' (default) = leave wins, the request is not honoured; 'request' = the request wins and they may be
+ *      rostered that day (and the rest days it needs) despite the leave. Every such conflict is listed in the execution log either way.
+ *   6. Soft 'prefer off' days (0 < value < 1 in variable_availability) add a small cost whenever the person is
+ *      rostered on them, so the search avoids them where it can. They pass every hard check.
+ *
+ * Per-person columns in fixed_availability:  max_nights_in_row, max_weekend_days_in_row (blank = no limit)
+ *   max_weekend_nights_in_row: optional; if blank, weekend nights also use max_nights_in_row
+ *   weekday_nights_allowed / weekend_nights_allowed: weekdays they can do nights on, e.g. Mon,Tue (blank = any)
+ * other_variables additions: split_labs / split_options, setting_labs / setting_values
+ *   settings: weight_hours, weight_weekends, weight_shift_types, weight_friday_twilight, weight_splits, weight_requests, weight_preferences, weight_fy2_split (keeps each FY2's hours before and after offset_start in proportion to the days either side), weight_public_holidays (penalty per public-holiday shift beyond a person's first, any shift type; a block covering several holiday days counts once), leave_vs_request (leave | request),
+ *             search_iterations, search_restarts, random_seed, search_time_limit_seconds,
+ *             friday_twilight_before_weekend (TRUE/FALSE), requests_waive_split_penalty (TRUE/FALSE, default FALSE: a split made to honour a request is still charged weight_splits)
+ * Twilight eligibility comes only from the Monday_tl..Friday_tl columns (the twilights column is not used, and may be deleted).
+ * DOC (day on call): active when "DOC" is listed in other_variables > shift_types_to_include. Mon-Fri only, allocated after
+ *   everything else, balanced on its own (DOC shifts per DOC WTE), not part of OOH hours, no tolerance and no rest days.
+ *   DOC WTE = (number of Monday_doc..Friday_doc flags that are TRUE) / 5, capped at the person's WTE; the DOC column itself is not used.
+ *   Pass 1: the day's twilight person if eligible (public holidays: always the twilight person). Pass 2: fill gaps with the
+ *   lowest DOC per DOC WTE. Pass 3: rebalance. Eligible = Monday_doc..Friday_doc flag for that weekday, not on leave, not on nights or a rest day.
+ * Nested rotas: other_variables > nested = 0 (this rota covers all nights), 1 or 2 (this rota covers alternate Fri-Thu
+ *   fortnights of nights; nest 1 takes the fortnight containing the first day, nest 2 the next, and so on). The other nest's
+ *   nights are shown as "sister rota" and are not checked. Weekend days and twilights are not nested.
+ */
+
+var ROTA_SHEET = 'rota_output';         // only columns A:H are rewritten
+var SUMMARY_SHEET = 'fairness_summary'; // created if missing
+var DEFAULT_WEIGHT_SPLITS = 150;         // cost of each split weekend/weekday block that nobody's own limits require (0 = splits are free)
+var DEFAULT_WEIGHT_FY2_SPLIT = 0;          // cost of an FY2 holding a different share of their hours before offset_start than the share of the rota before it; 0 = off (the sheet suggests 5)
+var DEFAULT_WEIGHT_HOLIDAYS = 30;          // cost per public-holiday shift (block) beyond a person's first, any shift type; 0 = ignore
+var DEFAULT_WEIGHT_PREFERENCES = 100;     // cost per day worked on a 'prefer off' day at value 1.0 (a 0.5 day costs half); 0 = ignore preferences
+var REQUESTS_SHEET = 'positive_work_requests';   // optional; ignored if the tab does not exist
+var DEFAULT_WEIGHT_REQUESTS = 1000;     // reward per honoured request (hard rules always win; 0 = ignore requests)
+var HOLIDAY_COLOUR = '#ffff00';         // rows for public holidays (other_variables > public_holidays)
+var CODE = { weekends: 1, nights: 2, twilights: 3 };   // also the allocation priority
+var CODE_NAME = ['', 'weekends', 'nights', 'twilights'];
+var DAY_NAMES = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+var SAFE_TOTAL_SECONDS = 270;           // hard ceiling for the search (Apps Script stops a run at 6 minutes)
+
+// =============================================================== menu + entry point
+// One menu for every script. A menu item whose script file you have not added to the project shows an error when clicked; delete the line if you do not use it.
+function onOpen() {
+  SpreadsheetApp.getUi().createMenu('Rota')
+    .addItem('Generate rota', 'generateRota')
+    .addSeparator()
+    .addItem('Highlight leave conflicts', 'highlightLeaveConflicts')       // leave_highlight.gs
+    .addItem('Highlight splits', 'splitCheckHighlight')                    // split_highlight.gs
+    .addSeparator()
+    .addItem('Set up dynamic_count', 'dcSetup')                            // dynamic_count_setup.gs
+    .addItem('Refresh zero column', 'refreshZeros')                        // refresh_zeros.gs
+    .addItem('Reset rota_output format', 'rfResetFormat')                  // reset_format.gs
+    .addToUi();
+}
+
+function generateRota() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var ui = SpreadsheetApp.getUi();
+  var started = Date.now();
+  try {
+    var inputs = {
+      fixed: ss.getSheetByName('fixed_availability').getDataRange().getValues(),
+      variable: ss.getSheetByName('variable_availability').getDataRange().getValues(),
+      other: ss.getSheetByName('other_variables').getDataRange().getValues(),
+      requests: ss.getSheetByName(REQUESTS_SHEET) ? ss.getSheetByName(REQUESTS_SHEET).getDataRange().getValues() : null
+    };
+    var res = runRota_(inputs, {
+      tz: ss.getSpreadsheetTimeZone(),
+      log: function (msg) { ss.toast(msg, 'Rota', 10); Logger.log(msg); }
+    });
+    writeOutputs_(ss, res);
+    if (res.requests.total) Logger.log(res.requests.summary.join('\n'));
+    if (res.conflicts.total) Logger.log(res.conflicts.lines.join('\n'));
+    if (res.preferences.total) Logger.log(res.preferences.summary.join('\n'));
+    if (res.doc) Logger.log(res.doc.lines.join('\n'));
+    Logger.log(res.holidays.lines.join('\n'));
+    var secs = Math.round((Date.now() - started) / 1000);
+    var msg = 'Rota written to "' + ROTA_SHEET + '" (A:' + String.fromCharCode(64 + res.out.rota[0].length) + ') and "' + SUMMARY_SHEET + '" in ' + secs + 's.\n\n';
+    if (res.problems.length) {
+      msg += 'PROBLEMS FOUND - please review before using this rota:\n - ' + res.problems.slice(0, 25).join('\n - ');
+      if (res.problems.length > 25) msg += '\n ...and ' + (res.problems.length - 25) + ' more (see ' + SUMMARY_SHEET + ')';
+    } else {
+      msg += 'All hard-rule checks passed.';
+    }
+    if (res.requests.total) msg += '\n\n' + res.requests.summary.slice(0, 12).join('\n') + (res.requests.summary.length > 12 ? '\n ...more in the execution log and ' + SUMMARY_SHEET : '');
+    if (res.conflicts.total) msg += '\n\n' + res.conflicts.lines.slice(0, 8).join('\n') + (res.conflicts.lines.length > 8 ? '\n ...more in the execution log and ' + SUMMARY_SHEET : '');
+    if (res.preferences.total) msg += '\n\n' + res.preferences.summary.slice(0, 8).join('\n') + (res.preferences.summary.length > 8 ? '\n ...more in the execution log and ' + SUMMARY_SHEET : '');
+    if (res.doc) msg += '\n\n' + res.doc.lines.join('\n');
+    msg += '\n\nPublic holiday cover (rows highlighted yellow):\n' + res.holidays.lines.join('\n');
+    ui.alert('Rota', msg, ui.ButtonSet.OK);
+  } catch (e) {
+    ui.alert('Rota failed', String(e && e.message ? e.message : e), ui.ButtonSet.OK);
+    throw e;
+  }
+}
+
+// =============================================================== small helpers
+function isBlank_(v) { return v === '' || v === null || v === undefined || (typeof v === 'number' && isNaN(v)); }
+function asFlag_(v) { return v === true || (typeof v === 'string' && v.trim().toLowerCase() === 'true'); }
+function numOr_(v, d) { return (v === undefined || v === null || isNaN(v)) ? d : v; }
+
+function table_(values) {
+  // a heading may carry a status tag, e.g. "shift_type (LIVE)" or "shift_notes (reference only)"; the tag is ignored
+  var header = values[0].map(function (h) { return String(h).replace(/\s*\((LIVE|reference only)\)\s*$/i, '').trim(); });
+  var cols = {};
+  header.forEach(function (h, j) {
+    if (h === '' || cols.hasOwnProperty(h)) return;
+    cols[h] = values.slice(1).map(function (r) { return r[j]; });
+  });
+  return { header: header, cols: cols, n: values.length - 1 };
+}
+
+function parseNums_(x) {
+  if (isBlank_(x)) return [];
+  var t = String(x).trim();
+  if (t === '' || t === 'NA') return [];
+  return t.split(/[,;]/).map(function (a) { return Math.round(Number(a.trim())); }).filter(function (a) { return !isNaN(a); });
+}
+
+// rows of a side-by-side definition table in other_variables, e.g. every shift_* column; the first column names the row
+function defRows_(tbl, keyCol, prefix) {
+  var keys = tbl.cols[keyCol];
+  if (!keys) return [];
+  var names = Object.keys(tbl.cols).filter(function (h) { return h.indexOf(prefix) === 0; });
+  var rows = [];
+  for (var i = 0; i < keys.length; i++) {
+    if (isBlank_(keys[i])) continue;
+    var r = {};
+    names.forEach(function (h) { r[h] = tbl.cols[h][i]; });
+    rows.push(r);
+  }
+  return rows;
+}
+
+function labList_(tbl, labCol, valCol) {
+  var out = {};
+  var labs = tbl.cols[labCol], vals = tbl.cols[valCol];
+  if (!labs || !vals) return out;
+  for (var i = 0; i < labs.length; i++) if (!isBlank_(labs[i])) out[String(labs[i]).trim()] = vals[i];
+  return out;
+}
+
+// "Mon,Tue" / "Monday; Tuesday" -> [1,2]; blank -> [] (meaning no restriction)
+function parseDays_(x) {
+  if (isBlank_(x)) return [];
+  var names = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'], out = [];
+  String(x).split(/[,;\/+\s]+/).forEach(function (t) {
+    t = t.trim().toLowerCase().slice(0, 3);
+    if (t === '') return;
+    var i = names.indexOf(t);
+    if (i < 0) throw new Error('fixed_availability: could not read weekday "' + t + '" in "' + x + '" (use e.g. Mon,Tue)');
+    if (out.indexOf(i + 1) < 0) out.push(i + 1);
+  });
+  return out;
+}
+
+function parseSplits_(x, dflt) {
+  if (isBlank_(x)) return dflt;
+  var parts = String(x).split(';').map(function (p) { return p.trim(); }).filter(function (p) { return p !== ''; });
+  return parts.map(function (p) { return p.split('+').map(function (n) { return parseInt(n, 10); }); });
+}
+
+// dates are handled as integer day numbers (days since 1970-01-01) so there are no time-zone surprises
+function toDay_(v, tz) {
+  var y, mo, d, m;
+  if (v instanceof Date) {
+    if (typeof Utilities !== 'undefined') {
+      m = Utilities.formatDate(v, tz, 'yyyy-MM-dd').split('-').map(Number); y = m[0]; mo = m[1]; d = m[2];
+    } else { y = v.getUTCFullYear(); mo = v.getUTCMonth() + 1; d = v.getUTCDate(); }
+  } else if (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}/.test(v)) {
+    m = v.slice(0, 10).split('-').map(Number); y = m[0]; mo = m[1]; d = m[2];
+  } else if (typeof v === 'number' && !isNaN(v)) {
+    return Math.round(v) + Math.round(Date.UTC(1899, 11, 30) / 864e5);   // sheet serial number
+  } else return null;
+  return Math.round(Date.UTC(y, mo - 1, d) / 864e5);
+}
+function dayStr_(n) { return new Date(n * 864e5).toISOString().slice(0, 10); }
+function dowOf_(n) { return ((n + 3) % 7 + 7) % 7 + 1; }   // Monday = 1 ... Sunday = 7
+
+function makeRng_(seed) {                                 // mulberry32 - repeatable, unlike Math.random
+  var a = (seed >>> 0) || 1;
+  var f = function () {
+    a = (a + 0x6D2B79F5) >>> 0;
+    var t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  f.int = function (n) { return Math.floor(f() * n); };
+  f.pick = function (arr) { return arr[Math.floor(f() * arr.length)]; };
+  f.shuffle = function (arr) {
+    for (var i = arr.length - 1; i > 0; i--) { var j = Math.floor(f() * (i + 1)); var t = arr[i]; arr[i] = arr[j]; arr[j] = t; }
+    return arr;
+  };
+  return f;
+}
+
+/**
+ * Turns other_variables into cfg (dates, which shifts are on, hours, tolerances, CIs, rest-day patterns, split options, rules, weights, settings).
+ * A cell in the shift_* / block_* / rule_* tables overrides the older list columns; a blank cell keeps the default or the old list.
+ * Anything wrong with the sheet that should stop the run is thrown here as an Error with a plain-English message (the run aborts, nothing is written).
+ */
+// =============================================================== configuration
+function buildConfig_(inp, tz) {
+  var other = table_(inp.other);
+  var dr = (other.cols['date_range'] || []).filter(function (v) { return !isBlank_(v); });
+  if (dr.length < 2) throw new Error('other_variables: date_range needs a start and an end date');
+  var start = toDay_(dr[0], tz), end = toDay_(dr[1], tz);
+  var fy2 = dr.length >= 3 ? toDay_(dr[2], tz) : start;
+
+  var nested = other.cols['nested'] ? other.cols['nested'][0] : 0;
+  nested = isBlank_(nested) ? 0 : Number(nested);
+  if (nested !== 0 && nested !== 1 && nested !== 2) throw new Error('other_variables: nested must be 0, 1 or 2');
+  var include = (other.cols['shift_types_to_include'] || []).filter(function (v) { return !isBlank_(v); }).map(function (v) { return String(v).trim().toLowerCase(); });
+  var docOn = include.indexOf('doc') >= 0;
+  var on = include.length ? { nights: include.indexOf('nights') >= 0, weekends: include.indexOf('weekends') >= 0, twilights: include.indexOf('twilights') >= 0 }
+                          : { nights: true, weekends: true, twilights: true };   // an empty list means the three main shifts
+  var zeroOn = include.length ? include.indexOf('zero') >= 0 : true;   // rest-day column: on when 'zero' is listed (or when the list is empty)
+
+  var tolRaw = labList_(other, 'tolerance_labs', 'tolerance'), tol = {};
+  Object.keys(tolRaw).forEach(function (k) { if (!isBlank_(tolRaw[k])) tol[k] = Number(tolRaw[k]); });
+  var tdef = { nights_start: 7, nights: 14, weekends: 14, twilights: 5 };
+  Object.keys(tdef).forEach(function (k) { if (tol[k] === undefined) tol[k] = tdef[k]; });
+
+  var ttmRaw = labList_(other, 'take_the_mean_labs', 'take_the_mean'), ttm = {};
+  Object.keys(ttmRaw).forEach(function (k) { ttm[k] = asFlag_(ttmRaw[k]); });
+
+  var hrsRaw = labList_(other, 'shift_hours_labs', 'shift_hours'), hours = {};
+  Object.keys(hrsRaw).forEach(function (k) { hours[k] = Number(hrsRaw[k]); });
+
+  var ciRaw = labList_(other, 'shift_CIs_labs', 'shift_CIs'), CI = {};
+  Object.keys(ciRaw).forEach(function (k) {
+    CI[k] = isBlank_(ciRaw[k]) ? [] : String(ciRaw[k]).split(',').map(function (x) { return x.trim(); }).filter(Boolean);
+  });
+
+  var zero = {};
+  (other.cols['zero_pattern_labs'] || []).forEach(function (lab, i) {
+    if (isBlank_(lab)) return;
+    zero[String(lab).trim()] = { pre: parseNums_(other.cols['zero_pattern_pre'][i]), post: parseNums_(other.cols['zero_pattern_post'][i]) };
+  });
+
+  var sp = labList_(other, 'split_labs', 'split_options');
+  var splits = {
+    wd_nights: parseSplits_(sp['weekday_nights'], [[2, 2]]),
+    wk_nights: parseSplits_(sp['weekend_nights'], [[2, 1], [1, 2]]),
+    wk_days: parseSplits_(sp['weekend_days'], [[1, 1]])
+  };
+
+  // ---- definition tables (shift_*, block_*, rule_*): a value written here replaces the older list above; a blank cell keeps it
+  var outName = { nights: 'nights', weekends: 'weekends', twilights: 'twilights', doc: 'DOC', zero: 'zero' };
+  var flagSuffix = { twilights: '_tl', doc: '_doc' };
+  var limitCols = { wd_nights: 'max_nights_in_row', wk_nights: 'max_weekend_nights_in_row', wk_days: 'max_weekend_days_in_row' };
+  var inductionBlocks = 2;
+  var bars = {}; Object.keys(BAR_RULES).forEach(function (k) { bars[k] = BAR_RULES[k]; });   // start-up bars in days, from the rule_ table
+  var fy2Label = 'new_FY2';                              // what FY2 rows are called in rota_output after the changeover (blank = keep names)
+  defRows_(other, 'shift_type', 'shift_').forEach(function (r) {
+    var nm = String(r.shift_type).trim(), key = nm.toLowerCase();
+    if (!isBlank_(r.shift_hours_per_day)) hours[nm] = Number(r.shift_hours_per_day);
+    if (!isBlank_(r.shift_tolerance_days) && key !== 'doc') tol[nm] = Number(r.shift_tolerance_days);
+    if (!isBlank_(r.shift_spaces_against)) {
+      var sa = String(r.shift_spaces_against).trim();
+      CI[nm] = sa.toLowerCase() === 'none' ? [] : sa.split(',').map(function (x) { return x.trim(); }).filter(Boolean);
+    }
+    if (!isBlank_(r.shift_take_the_mean)) ttm[nm] = asFlag_(r.shift_take_the_mean);
+    if (!isBlank_(r.shift_output_column)) outName[key] = String(r.shift_output_column).trim();
+    if (!isBlank_(r.shift_day_flag_suffix) && flagSuffix[key] !== undefined) flagSuffix[key] = String(r.shift_day_flag_suffix).trim();
+  });
+  var blockKey = { weekend_days: 'wk_days', nights_weekend: 'wk_nights', nights_weekday: 'wd_nights' };
+  var zeroKey = { weekend_days: 'weekends', nights_weekend: 'nights_weekend', nights_weekday: 'nights_weekday' };
+  defRows_(other, 'block_name', 'block_').forEach(function (r) {
+    var b = String(r.block_name).trim();
+    if (b === 'nights_joined') {                        // rest days for a run of nights that crosses Thursday -> Friday (same person on both blocks)
+      if (String(r.block_zero_pre).trim().toLowerCase() === 'off') return;
+      zero.nights_joined = { pre: parseNums_(r.block_zero_pre), post: parseNums_(r.block_zero_post) };
+      return;
+    }
+    if (!blockKey[b]) return;
+    if (!isBlank_(r.block_split_options)) splits[blockKey[b]] = parseSplits_(r.block_split_options, splits[blockKey[b]]);
+    var z = zero[zeroKey[b]] || { pre: [], post: [] };
+    if (!isBlank_(r.block_zero_pre)) z.pre = parseNums_(r.block_zero_pre);
+    if (!isBlank_(r.block_zero_post)) z.post = parseNums_(r.block_zero_post);
+    zero[zeroKey[b]] = z;
+    if (!isBlank_(r.block_max_in_row_column)) limitCols[blockKey[b]] = String(r.block_max_in_row_column).trim();
+  });
+  defRows_(other, 'rule_name', 'rule_').forEach(function (r) {
+    var nmr = String(r.rule_name).trim();
+    if (nmr === 'start_up_nights' && !isBlank_(r.rule_value)) tol.nights_start = Number(r.rule_value);
+    if (nmr === 'induction' && !isBlank_(r.rule_value)) inductionBlocks = Math.max(0, Math.round(Number(r.rule_value)));
+    if (BAR_RULES[nmr] !== undefined && !isBlank_(r.rule_value)) {
+      var bv = Number(r.rule_value);
+      if (isNaN(bv) || bv < 0) throw new Error('other_variables: rule ' + nmr + ' must be a whole number of days (0 or more), not "' + r.rule_value + '"');
+      bars[nmr] = Math.round(bv);
+    }
+    if (nmr === 'fy2_new_label' && r.rule_value !== undefined && r.rule_value !== null) fy2Label = String(r.rule_value).trim();
+  });
+
+  ['nights_weekend', 'nights_weekday', 'weekends'].forEach(function (k) {
+    if (!zero[k]) throw new Error('other_variables: no rest-day (zero) pattern for "' + k + '" - fill block_zero_pre / block_zero_post for it in the block_* table');
+  });
+  ['nights', 'weekends', 'twilights'].forEach(function (k) {
+    if (hours[k] === undefined || isNaN(hours[k])) throw new Error('other_variables: no hours for "' + k + '" - fill shift_hours_per_day in the shift_* table');
+  });
+
+  // seniority order, most senior first: the grade_order column of other_variables (the built-in order is used if it is empty)
+  var gradeOrder = (other.cols['grade_order'] || []).filter(function (v) { return !isBlank_(v); }).map(function (v) { return String(v).trim(); });
+  if (!gradeOrder.length) gradeOrder = ['spr_other', 'ST6', 'ST5', 'ST4', 'spr_other_new', 'SHO_other', 'CT3', 'CT2', 'GPST2', 'CT1', 'SHO_other_new', 'GPST1', 'FY2'];
+
+  var set = labList_(other, 'setting_labs', 'setting_values');
+  var num = function (name, d) { return (set[name] === undefined || isBlank_(set[name])) ? d : Number(set[name]); };
+
+  return {
+    nested: nested, docOn: docOn, zeroOn: zeroOn, on: on, start: start, end: end, fy2Start: fy2, tol: tol, ttm: ttm, hours: hours, CI: CI, zero: zero, splits: splits, outName: outName, flagSuffix: flagSuffix, limitCols: limitCols, inductionBlocks: inductionBlocks, bars: bars, fy2Label: fy2Label, hasFy2Change: dr.length >= 3 && fy2 > start && fy2 <= end,
+    expOrder: gradeOrder,
+    leaveVsRequestRaw: isBlank_(set['leave_vs_request']) ? '' : String(set['leave_vs_request']).trim().toLowerCase(),
+    leaveVsRequest: (!isBlank_(set['leave_vs_request']) && String(set['leave_vs_request']).trim().toLowerCase().indexOf('req') === 0) ? 'request' : 'leave',
+    splitsPenalisedForRequests: set['requests_waive_split_penalty'] === undefined || isBlank_(set['requests_waive_split_penalty']) ? true : !asFlag_(set['requests_waive_split_penalty']),
+    zeroRefs: set['zero_as_cell_references'] === undefined || isBlank_(set['zero_as_cell_references']) ? true : asFlag_(set['zero_as_cell_references']),
+    friBeforeWeekend: set['friday_twilight_before_weekend'] === undefined || isBlank_(set['friday_twilight_before_weekend']) ? true : asFlag_(set['friday_twilight_before_weekend']),
+    weights: [num('weight_hours', 1), num('weight_weekends', 100), num('weight_shift_types', 20), num('weight_friday_twilight', 20), num('weight_splits', DEFAULT_WEIGHT_SPLITS), num('weight_requests', DEFAULT_WEIGHT_REQUESTS), num('weight_preferences', DEFAULT_WEIGHT_PREFERENCES), num('weight_public_holidays', DEFAULT_WEIGHT_HOLIDAYS), num('weight_fy2_split', DEFAULT_WEIGHT_FY2_SPLIT)],
+    iters: num('search_iterations', 300000),
+    restarts: Math.max(1, num('search_restarts', 5)),
+    seed: num('random_seed', 1),
+    timeLimit: Math.min(num('search_time_limit_seconds', 200), SAFE_TOTAL_SECONDS)
+  };
+}
+
+// =============================================================== model (static structure)
+// Days barred at the start of a post, all read from the rule_ table (BAR_RULES holds the defaults).
+var BAR_RULES = {
+  fy2_bar_nights: 28, fy2_bar_weekends: 19, fy2_bar_twilights: 5, fy2_bar_doc: 3,
+  new_starter_bar_nights: 14, new_starter_bar_weekends: 0, new_starter_bar_twilights: 0, new_starter_bar_doc: 3,
+  gp_bar_doc: 3
+};
+function makeGradeGrid_(N, fy2Last, startMonth, bars, hasChange) {
+  function rep(v, n) { var a = []; for (var i = 0; i < Math.max(0, n); i++) a.push(v); return a; }
+  function bar(startN, changeN) {                         // allowed-day flags, 0-based: day d -> [d-1]
+    var a = rep(true, N), i;
+    for (i = 0; i < startN && i < N; i++) a[i] = false;
+    if (hasChange) for (i = fy2Last; i < fy2Last + changeN && i < N; i++) a[i] = false;
+    return a;
+  }
+  function mk(key, fy2Start) {
+    var n = bars['fy2_bar_' + key], nn = bars['new_starter_bar_' + key];
+    return { FY2: bar(fy2Start ? n : 0, n), other_new: bar(nn, 0), gp: rep(true, N), old_hand: rep(true, N) };
+  }
+  // Rotas start on the first Wednesday of February or of August. A February rota starts with the FY2s already mid-post (they rotated in in December),
+  // so none of the start-up bars (nights, weekends, twilights or DOC) apply to them at the start; an August rota starts with new FY2s, so all of them do.
+  // Either way the bars apply again from offset_start, when the next FY2s arrive.
+  var startBar = startMonth !== 2;
+  var doc = { FY2: bar(startBar ? bars.fy2_bar_doc : 0, bars.fy2_bar_doc), other_new: bar(bars.new_starter_bar_doc, 0), gp: bar(bars.gp_bar_doc, 0), old_hand: rep(true, N) };
+  return { nights: mk('nights', startBar), weekends: mk('weekends', startBar), twilights: mk('twilights', startBar), DOC: doc };
+}
+
+function zeroDaysFor_(cfg, N, kind, days, blockDays) {
+  var z = [], i, zp, last = days[days.length - 1], bl = blockDays[blockDays.length - 1];
+  if (kind === 'wk_nights') {
+    zp = cfg.zero.nights_weekend;
+    zp.pre.forEach(function (q) { z.push(days[0] - q); });
+    (last === bl ? zp.post : zp.post.slice(0, 1)).forEach(function (q) { z.push(last + q); });
+  } else if (kind === 'wd_nights') {
+    zp = cfg.zero.nights_weekday;
+    zp.pre.forEach(function (q) { z.push(days[0] - q); });
+    zp.post.forEach(function (q) { z.push(last + q); });
+  } else if (kind === 'wk_days') {
+    zp = cfg.zero.weekends;
+    zp.pre.forEach(function (q) { z.push(days[0] - q); });
+    zp.post.forEach(function (q) { z.push(last + q); });
+  }
+  return z.filter(function (d) { return d >= 1 && d <= N; });
+}
+
+// positive_work_requests: same layout as rota_output; a name in nights / weekends / twilights = a request to work it
+function parseRequests_(values, tz) {
+  var list = [], warnings = [];
+  if (!values || values.length < 2) return { list: list, warnings: warnings };
+  var t = table_(values), dates = t.cols['date'];
+  if (!dates) { warnings.push(REQUESTS_SHEET + ': no "date" column - requests ignored'); return { list: list, warnings: warnings }; }
+  [['nights', 2], ['weekends', 1], ['twilights', 3]].forEach(function (pair) {
+    var col = t.cols[pair[0]]; if (!col) return;
+    for (var r = 0; r < col.length; r++) {
+      var cell = col[r];
+      if (isBlank_(cell) || String(cell).trim() === '') continue;
+      var dn = toDay_(dates[r], tz);
+      if (dn === null) { warnings.push(REQUESTS_SHEET + ' row ' + (r + 2) + ': date not recognised - ignored'); continue; }
+      String(cell).split(/[,;\n]+/).forEach(function (nm) { nm = nm.trim(); if (nm) list.push({ name: nm, day: dn, code: pair[1] }); });
+    }
+  });
+  return { list: list, warnings: warnings };
+}
+
+/**
+ * Builds the static model m from cfg plus fixed_availability, variable_availability and the requests. Nothing here changes during the search.
+ * Key parts: m.staff (one object per person), m.leave / m.pref (S*W arrays: 1 = leave, 0..1 = prefer off), m.grid (days each start-up group may work),
+ * m.units (the things that get assigned: a run of nights, a run of weekend days or one twilight), m.blocks (a block groups the alternative ways of
+ * splitting the same days into units: blocks[b].units[option] = list of unit indexes), u.ok / u.elig (who may take a unit on static rules alone),
+ * m.hol, m.sister (nested rotas), m.reqFeas (requests that can be honoured) and m.needs (who needs a block split because of their own limits).
+ * Index convention: person p = 0..S-1, day d = 1..N (day 1 = start_date), flat arrays are indexed p * W + d with W = N + a margin of days.
+ */
+function buildModel_(inp, cfg, tz) {
+  var fx = table_(inp.fixed), c = fx.cols, i, j, p, d;
+  var rows = [];
+  for (i = 0; i < fx.n; i++) if (!isBlank_(c['staff_name'][i])) rows.push(i);
+  var S = rows.length;
+  if (S === 0) throw new Error('fixed_availability has no staff');
+  var tlCols = DAY_NAMES.slice(0, 5).map(function (n) { return n + cfg.flagSuffix.twilights; });
+  var staff = rows.map(function (r) {
+    return {
+      name: String(c['staff_name'][r]).trim(), grade: String(c['grade'][r]).trim(),
+      newStarter: asFlag_(c['new_starter'][r]), nightsStart: asFlag_(c['nights_start'][r]), wte: Number(c['WTE'][r]),
+      nights: asFlag_(c['nights'][r]), weekends: asFlag_(c['weekends'][r]), twilights: false,   // set below from the Monday_tl..Friday_tl flags
+      tl: tlCols.map(function (col) { return c[col] ? asFlag_(c[col][r]) : true; }),
+      docDays: DAY_NAMES.slice(0, 5).map(function (n) { return c[n + cfg.flagSuffix.doc] ? asFlag_(c[n + cfg.flagSuffix.doc][r]) : false; }),
+      maxNights: c[cfg.limitCols.wd_nights] && !isBlank_(c[cfg.limitCols.wd_nights][r]) ? Number(c[cfg.limitCols.wd_nights][r]) : NaN,
+      maxWkNights: c[cfg.limitCols.wk_nights] && !isBlank_(c[cfg.limitCols.wk_nights][r]) ? Number(c[cfg.limitCols.wk_nights][r]) : NaN,
+      maxWdays: c[cfg.limitCols.wk_days] && !isBlank_(c[cfg.limitCols.wk_days][r]) ? Number(c[cfg.limitCols.wk_days][r]) : NaN,
+      wdNightsAllowed: c['weekday_nights_allowed'] ? parseDays_(c['weekday_nights_allowed'][r]) : [],   // [] = any weekday
+      wkNightsAllowed: c['weekend_nights_allowed'] ? parseDays_(c['weekend_nights_allowed'][r]) : []
+    };
+  });
+  staff.forEach(function (st) { st.twilights = st.tl.some(Boolean); });   // on the twilight rota = any Monday_tl..Friday_tl flag TRUE (the twilights column is not used)
+  staff.forEach(function (st) { st.doc = st.docDays.some(Boolean); });   // DOC-eligible = any Monday_doc..Friday_doc flag TRUE (the DOC column is not used)
+  var N = cfg.end - cfg.start + 1;
+  if (N < 7) throw new Error('rota is shorter than a week - check date_range');
+  var W = N + 2;
+  var dayNum = function (d) { return cfg.start + d - 1; };
+  var dow = new Uint8Array(W), fri = new Uint8Array(W);
+  for (d = 1; d <= N; d++) { dow[d] = dowOf_(dayNum(d)); fri[d] = dow[d] === 5 ? 1 : 0; }
+
+  // public holidays (other_variables > public_holidays): hol[d] = 1 on those rota days
+  var hol = new Uint8Array(W), nHol = 0;
+  (table_(inp.other).cols['public_holidays'] || []).forEach(function (v) {
+    if (isBlank_(v)) return;
+    var hd = toDay_(v, tz);
+    if (hd !== null && hd >= cfg.start && hd <= cfg.end && !hol[hd - cfg.start + 1]) { hol[hd - cfg.start + 1] = 1; nHol++; }
+  });
+
+  // leave: matched on date and on staff name, so mismatches warn instead of crashing
+  var warnings = [];
+  ['nights', 'weekends', 'twilights'].forEach(function (k) { if (!cfg.on[k]) warnings.push(k + ' is not listed in shift_types_to_include - not allocated, no column in rota_output'); });
+  var vr = table_(inp.variable), vdates = vr.cols['date'] || [], rowOf = {};
+  vdates.forEach(function (v, r) { var dn = toDay_(v, tz); if (dn !== null) rowOf[dn] = r; });
+  var leave = new Uint8Array(S * W), pref = new Int16Array(S * W), missing = 0;   // pref: 'prefer off' in percent (1-99)
+  for (d = 1; d <= N; d++) if (rowOf[dayNum(d)] === undefined) missing++;
+  if (missing) warnings.push(missing + ' rota dates not found in variable_availability - treated as no leave');
+  staff.forEach(function (s, p) {
+    var col = vr.cols[s.name];
+    if (!col) { warnings.push('no leave column for ' + s.name + ' - treated as no leave'); return; }
+    for (var dd = 1; dd <= N; dd++) { var r = rowOf[dayNum(dd)]; if (r === undefined) continue; var lv = Number(col[r]); if (lv >= 1) leave[p * W + dd] = 1; else if (lv > 0) pref[p * W + dd] = Math.max(1, Math.min(99, Math.round(lv * 100))); }
+  });
+
+  // positive work requests are read here, before eligibility, because a request can override leave on its own day
+  var pr = parseRequests_(inp.requests, tz);
+  pr.warnings.forEach(function (t) { warnings.push(t); });
+  if (cfg.leaveVsRequestRaw !== '' && cfg.leaveVsRequestRaw !== 'leave' && cfg.leaveVsRequestRaw.indexOf('req') !== 0)
+    warnings.push('setting leave_vs_request = "' + cfg.leaveVsRequestRaw + '" not recognised (use leave or request) - using leave');
+  var staffIdx = {};
+  staff.forEach(function (st, pi) { staffIdx[st.name.toLowerCase()] = pi; });
+  var ovr = new Uint8Array(4 * S * W);                 // ovr[(code*S+p)*W+day] = 1: a winning request for that shift on that day (beats leave that day and on its rest days)
+  var dayConflicts = [];                               // request on a day the person has leave (hard) or prefers to be off (soft)
+  pr.list.forEach(function (rq) {
+    var pi = staffIdx[rq.name.toLowerCase()], dd = rq.day - cfg.start + 1;
+    if (pi === undefined || dd < 1 || dd > N) return;
+    if (!cfg.on[CODE_NAME[rq.code]]) return;           // that shift is not on this rota
+    var hardL = leave[pi * W + dd] === 1, softL = pref[pi * W + dd] > 0;
+    if (cfg.leaveVsRequest === 'request') ovr[(rq.code * S + pi) * W + dd] = 1;   // beats leave on that day and on the rest days that shift needs
+    if (!hardL && !softL) return;
+    dayConflicts.push({ name: staff[pi].name, p: pi, d: dd, code: rq.code, date: dayStr_(rq.day), type: CODE_NAME[rq.code], hard: hardL, pv: pref[pi * W + dd] });
+  });
+
+  var startMonth = Number(dayStr_(cfg.start).slice(5, 7));
+  var grid = makeGradeGrid_(N, cfg.fy2Start - cfg.start, startMonth, cfg.bars, cfg.hasFy2Change);
+  var gstart = staff.map(function (s) { return s.grade === 'FY2' ? 'FY2' : (s.newStarter ? 'other_new' : (s.grade === 'GPST1' || s.grade === 'GPST2' ? 'gp' : 'old_hand')); });
+  var badGrade = staff.filter(function (s) { return cfg.expOrder.indexOf(s.grade) < 0; });
+  if (badGrade.length) {
+    throw new Error('fixed_availability: grade not recognised for ' + badGrade.map(function (s) { return s.name + ' ("' + s.grade + '")'; }).join(', ') +
+      '. Grades must match the grade_order column in other_variables exactly (case matters). Valid grades: ' + cfg.expOrder.join(', ') + '.');
+  }
+  var rank = staff.map(function (s) { return cfg.expOrder.indexOf(s.grade); });
+
+  // ---- blocks -> units
+  var groups = [], k = 0;
+  i = 1;
+  while (i <= N) {
+    j = i; var kind;
+    if (dow[i] <= 4) { while (j < N && dow[j + 1] <= 4) j++; kind = 'wd_nights'; }
+    else { while (j < N && dow[j + 1] >= 5) j++; kind = 'wk_nights'; }
+    k++; groups.push({ kind: kind, days: range_(i, j), k: k }); i = j + 1;
+  }
+  var dayGroups = [];
+  i = 1;
+  while (i <= N) {
+    if (dow[i] >= 6) { j = i; while (j < N && dow[j + 1] >= 6) j++; dayGroups.push({ kind: 'wk_days', days: range_(i, j), k: 0 }); i = j + 1; }
+    else i++;
+  }
+  // nested rotas: nights come in Fri-Thu chunks (a Fri-Sun block plus the Mon-Thu block after it); a nest keeps alternate chunks
+  var sister = new Uint8Array(W);
+  if (cfg.nested > 0 && cfg.on.nights) {
+    var chunk = 0;
+    groups.forEach(function (g, gi) { if (g.kind === 'wk_nights' && gi > 0) chunk++; g.chunk = chunk; });
+    groups = groups.filter(function (g) {
+      var mine = cfg.nested === 1 ? g.chunk % 2 === 0 : g.chunk % 2 === 1;
+      if (!mine) g.days.forEach(function (dd) { sister[dd] = 1; });
+      return mine;
+    });
+  }
+  var specs = (cfg.on.weekends ? dayGroups : []).concat(cfg.on.nights ? groups : []);
+  var korder = { wk_days: 1, wk_nights: 2, wd_nights: 3 };
+  specs.sort(function (a, b) { return (korder[a.kind] - korder[b.kind]) || (a.days[0] - b.days[0]); });
+
+  var units = [], blocks = [];
+  var wkKey = function (dd) { return dd - (((dow[dd] - 5) % 7) + 7) % 7; };   // index of that weekend's Friday
+  specs.forEach(function (sp) {
+    var code = sp.kind === 'wk_days' ? 1 : 2;
+    var tmpl = [[sp.days.length]].concat((cfg.splits[sp.kind] || []).filter(function (t) {
+      return t.reduce(function (x, y) { return x + y; }, 0) === sp.days.length;
+    }));
+    var b = { kind: sp.kind, days: sp.days, units: [] };
+    tmpl.forEach(function (t, o) {
+      var pos = 0, us = [];
+      t.forEach(function (ln) {
+        var sd = sp.days.slice(pos, pos + ln); pos += ln;
+        units.push({ code: code, days: sd, kind: sp.kind, k: sp.k, block: blocks.length, opt: o, blockLast: sp.days[sp.days.length - 1],
+                     zero: zeroDaysFor_(cfg, N, sp.kind, sd, sp.days), wkey: sp.kind !== 'wd_nights' ? wkKey(sd[0]) : 0, wid: 0 });
+        us.push(units.length - 1);
+      });
+      b.units.push(us);
+    });
+    blocks.push(b);
+  });
+  for (d = 1; d <= N; d++) {
+    if (dow[d] <= 5 && cfg.on.twilights) {
+      units.push({ code: 3, days: [d], kind: 'twi', k: 0, block: blocks.length, opt: 0, zero: [], wkey: 0, wid: 0 });
+      blocks.push({ kind: 'twi', days: [d], units: [[units.length - 1]] });
+    }
+  }
+  // joined runs of nights: a weekday-night piece that ends on Thursday and a weekend-night piece that starts on the Friday after it
+  if (cfg.zero.nights_joined) {
+    units.forEach(function (u1, i1) {
+      if (u1.kind !== 'wd_nights' || dow[u1.days[u1.days.length - 1]] !== 4) return;
+      units.forEach(function (u2, i2) {
+        if (u2.kind === 'wk_nights' && u2.days[0] === u1.days[u1.days.length - 1] + 1) {
+          (u1.joinNext = u1.joinNext || []).push(i2); (u2.joinPrev = u2.joinPrev || []).push(i1);
+        }
+      });
+    });
+  }
+  var keys = {}, keyList = [];
+  units.forEach(function (u) { if (u.wkey !== 0 && keys[u.wkey] === undefined) { keys[u.wkey] = 1; keyList.push(u.wkey); } });
+  keyList.sort(function (a, b) { return a - b; });
+  var wid = {};
+  keyList.forEach(function (key, idx) { wid[key] = idx + 1; });
+  units.forEach(function (u) { u.wid = u.wkey !== 0 ? wid[u.wkey] : 0; });
+
+  units.forEach(function (u) { u.hol = u.days.some(function (dd) { return hol[dd] === 1; }) ? 1 : 0; });
+
+  // ---- static eligibility (everything that does not depend on the rota so far)
+  // why person p cannot take unit u (static rules only); '' = allowed
+  function unitReason_(u, p) {
+    var nm = CODE_NAME[u.code], st = staff[p], q;
+    if (!st[nm]) return 'not on the ' + nm + ' rota (fixed_availability)';
+    for (q = 0; q < u.days.length; q++) if (!grid[nm][gstart[p]][u.days[q] - 1]) return 'barred from ' + nm + ' on ' + dayStr_(dayNum(u.days[q])) + ' by the grade / new-starter start-up rules';
+    var all = u.days.concat(u.zero);
+    var anyOvr = false;                                  // a request that beats leave also beats leave on the rest days that shift needs
+    for (q = 0; q < u.days.length; q++) if (ovr[(u.code * S + p) * W + u.days[q]]) anyOvr = true;
+    for (q = 0; q < all.length; q++) if (leave[p * W + all[q]] && !(q < u.days.length ? ovr[(u.code * S + p) * W + all[q]] : anyOvr)) return 'leave on ' + dayStr_(dayNum(all[q])) + (u.days.indexOf(all[q]) < 0 ? ' (a rest day the shift needs)' : '');
+    if (u.code === 3 && !st.tl[dow[u.days[0]] - 1] && !ovr[(3 * S + p) * W + u.days[0]]) return 'does not do twilights on ' + DAY_NAMES[dow[u.days[0]] - 1] + 's';
+    if (u.code === 2 && u.days[0] < cfg.tol.nights_start && !st.nightsStart) return 'not flagged nights_start (nights in the first ' + cfg.tol.nights_start + ' days)';
+    if (u.code === 2) {                                   // only certain nights of the week
+      var al = u.kind === 'wd_nights' ? st.wdNightsAllowed : st.wkNightsAllowed;
+      if (al.length && !u.days.every(function (dd) { return al.indexOf(dow[dd]) >= 0; })) return 'cannot do nights on that day of the week (weekday/weekend_nights_allowed)';
+    }
+    var lim = u.code === 2 ? (u.kind === 'wk_nights' && !isNaN(st.maxWkNights) ? st.maxWkNights : st.maxNights) : (u.code === 1 ? st.maxWdays : NaN);
+    if (!isNaN(lim) && u.days.length > lim) return 'limit of ' + lim + ' in a row';
+    return '';
+  }
+  units.forEach(function (u) {
+    var ok = new Uint8Array(S);
+    for (p = 0; p < S; p++) if (unitReason_(u, p) === '') ok[p] = 1;
+    u.ok = ok;
+  });
+  // first two night blocks clash with induction: only the two most senior eligible people may take them
+  var indKs = []; for (var ik = 1; ik <= cfg.inductionBlocks; ik++) indKs.push(ik);
+  indKs.forEach(function (kk) {
+    var us = units.filter(function (u) { return u.code === 2 && u.k === kk; });
+    if (!us.length) return;
+    var cand = [];
+    for (var pp = 0; pp < S; pp++) if (us.some(function (u) { return u.ok[pp]; })) cand.push(pp);
+    if (cand.length >= 2) {
+      var cut = cand.map(function (x) { return rank[x]; }).sort(function (a, b) { return a - b; })[1];
+      us.forEach(function (u) { for (var pp = 0; pp < S; pp++) if (rank[pp] > cut) u.ok[pp] = 0; });
+    }
+  });
+  units.forEach(function (u) { u.elig = []; for (var pp = 0; pp < S; pp++) if (u.ok[pp]) u.elig.push(pp); });
+
+  // who "requires" a split of a block: their own limits (max in a row / allowed nights) stop them working the whole block.
+  // A split is only penalised when none of the people on it needs it.
+  var needs = blocks.map(function (b) {
+    if (b.kind === 'twi') return null;
+    var u0 = units[b.units[0][0]], len = b.days.length, a = new Uint8Array(S);
+    for (var q = 0; q < S; q++) {
+      var st = staff[q], need = false;
+      if (u0.code === 2) {
+        var al2 = b.kind === 'wd_nights' ? st.wdNightsAllowed : st.wkNightsAllowed;
+        if (al2.length && !b.days.every(function (dd) { return al2.indexOf(dow[dd]) >= 0; })) need = true;
+        var l2 = (b.kind === 'wk_nights' && !isNaN(st.maxWkNights)) ? st.maxWkNights : st.maxNights;
+        if (!isNaN(l2) && len > l2) need = true;
+      } else if (!isNaN(st.maxWdays) && len > st.maxWdays) need = true;
+      a[q] = need ? 1 : 0;
+    }
+    return a;
+  });
+
+  // ---- positive work requests: resolve each to a person, a day and the units that could cover it
+  var reqs = [], reqSeen = {};
+  pr.list.forEach(function (rq) {
+    var r = { name: rq.name, date: dayStr_(rq.day), typeName: CODE_NAME[rq.code], code: rq.code, p: -1, d: rq.day - cfg.start + 1, block: -1, feasible: false, reason: '' };
+    var key = rq.name.toLowerCase() + '|' + rq.day + '|' + rq.code;
+    if (reqSeen[key]) return;
+    reqSeen[key] = 1;
+    reqs.push(r);
+    if (r.d < 1 || r.d > N) { r.reason = 'date is outside the rota'; return; }
+    if (staffIdx[rq.name.toLowerCase()] === undefined) { r.reason = 'name not found in fixed_availability'; return; }
+    r.p = staffIdx[rq.name.toLowerCase()]; r.name = staff[r.p].name;
+    if (!cfg.on[CODE_NAME[rq.code]]) { r.reason = CODE_NAME[rq.code] + ' are not on this rota (not listed in shift_types_to_include)'; return; }
+    var cover = units.filter(function (u) { return u.code === rq.code && u.days.indexOf(r.d) >= 0; });
+    if (!cover.length && rq.code === 2 && sister[r.d]) { r.reason = 'that night belongs to the sister rota (nested = ' + cfg.nested + ')'; return; }
+    if (!cover.length) { r.reason = rq.code === 1 ? 'weekend day shifts are Saturday and Sunday only' : (rq.code === 3 ? 'twilights run Monday to Friday only' : 'no such shift on that date'); return; }
+    r.block = cover[0].block;
+    if (cover.some(function (u) { return u.ok[r.p]; })) { r.feasible = true; return; }
+    cover.sort(function (a, b) { return a.days.length - b.days.length; });
+    r.reason = unitReason_(cover[0], r.p) || 'reserved for the two most senior staff (induction rule for the first two night blocks)';
+  });
+
+  // a split made to honour someone's request counts as required (not penalised): remember who requested what, per unit
+  reqs.forEach(function (r) {
+    if (!r.feasible) return;
+    units.forEach(function (u) {
+      if (u.code === r.code && u.days.indexOf(r.d) >= 0) { if (!u.reqP) u.reqP = {}; u.reqP[r.p] = 1; }
+    });
+  });
+
+  var friPairs = [];
+  for (d = 1; d < N; d++) if (dow[d] === 5) friPairs.push(d);
+  var wte = staff.map(function (s) { return s.wte; });
+  var fl = { nights: staff.map(function (s) { return s.nights; }), weekends: staff.map(function (s) { return s.weekends; }), twilights: staff.map(function (s) { return s.twilights; }) };
+  return {
+    fy2No: (function () { var c = 0; return staff.map(function (x) { return x.grade === 'FY2' ? ++c : 0; }); })(), grid: grid, gstart: gstart, fy2Last: cfg.fy2Start - cfg.start, sister: sister, hol: hol, nHol: nHol, cfg: cfg, staff: staff, S: S, N: N, W: W, dow: dow, fri: fri, wte: wte, leave: leave, fl: fl,
+    doesWk: staff.map(function (s) { return (cfg.on.weekends && s.weekends) || (cfg.on.nights && s.nights); }),
+    units: units, blocks: blocks, needs: needs, pref: pref, ovr: ovr, dayConflicts: dayConflicts, reqs: reqs, reqFeas: reqs.filter(function (r) { return r.feasible; }), nWk: keyList.length, friPairs: friPairs, startDay: cfg.start, warnings: warnings, rng: null
+  };
+}
+
+function range_(a, b) { var r = []; for (var i = a; i <= b; i++) r.push(i); return r; }
+
+/**
+ * A fresh, empty search state. The state is everything that changes during the search; every counter below is kept in step by place_ and must never be
+ * edited anywhere else.
+ *   work[p*W+d]   shift code the person works that day (1 weekend days, 2 nights, 3 twilights, 0 none)
+ *   zero[p*W+d]   how many rest-day claims the person has on that day (>0 = on a rest day); zwk counts those caused by weekend-day shifts only
+ *   assign[u]     person holding unit u (-1 = nobody); zApp[u] = the rest days applied for u when it was placed (so they can be taken off again exactly)
+ *   opt[b]        which split option of block b is in use; act[u] = 1 if unit u belongs to the option in use
+ *   occ[code*W+d] person on that shift that day (-1 = nobody); nn / wd / tw = nights, weekend days, twilights per person
+ *   wk / wkCount  weekend worked flags and counts per person; hc = public-holiday shifts held; prefTotal = running total of prefer-off days worked
+ */
+// =============================================================== state, rules, cost
+function newState_(m) {
+  var U = m.units.length, B = m.blocks.length, s = {
+    work: new Int8Array(m.S * m.W), zero: new Int16Array(m.S * m.W), zwk: new Int16Array(m.S * m.W),
+    nn: new Float64Array(m.S), wd: new Float64Array(m.S), tw: new Float64Array(m.S),
+    wk: new Int16Array(m.S * (m.nWk + 1)), wkCount: new Float64Array(m.S),
+    assign: new Int32Array(U).fill(-1), zApp: new Array(U).fill(null), opt: new Int32Array(B), act: new Uint8Array(U), prefTotal: 0, hc: new Int16Array(m.S),
+    occ: new Int16Array(4 * m.W).fill(-1)            // occ[code*W + day] = person on that shift that day
+  };
+  for (var u = 0; u < U; u++) s.act[u] = m.units[u].opt === 0 ? 1 : 0;
+  return s;
+}
+
+// rest days a unit needs when person p holds it. A weekday-night piece ending Thursday and a weekend-night piece starting Friday, both held by p,
+// are one run: the run gets the nights_joined pattern (rest before its first night, rest after its last) instead of the two blocks' own rest days.
+// 'assume' is a unit that should be treated as already held by p (used to look ahead in conflict_).
+function effZero_(m, s, ui, p, assume) {
+  var u = m.units[ui], J = m.cfg.zero.nights_joined, i, x, out = [], N = m.N;
+  if (!J) return u.zero;
+  if (u.joinNext) for (i = 0; i < u.joinNext.length; i++) {
+    x = u.joinNext[i];
+    if (x === assume || s.assign[x] === p) { J.pre.forEach(function (q) { out.push(u.days[0] - q); }); return out.filter(function (d) { return d >= 1 && d <= N; }); }
+  }
+  if (u.joinPrev) for (i = 0; i < u.joinPrev.length; i++) {
+    x = u.joinPrev[i];
+    if (x === assume || s.assign[x] === p) {
+      var last = u.days[u.days.length - 1];
+      (last === u.blockLast ? J.post : J.post.slice(0, 1)).forEach(function (q) { out.push(last + q); });
+      return out.filter(function (d) { return d >= 1 && d <= N; });
+    }
+  }
+  return u.zero;
+}
+
+function applyZero_(m, s, ui, p, list, sign) {
+  var base = p * m.W, kd = m.units[ui].kind === 'wk_days';
+  for (var i = 0; i < list.length; i++) { s.zero[base + list[i]] += sign; if (kd) s.zwk[base + list[i]] += sign; }
+}
+
+/**
+ * Put person p on unit ui (sign = 1) or take them off it (sign = -1), updating every counter in the state. This is the only function that may change
+ * the state's assignments, and a +1 followed by a -1 must leave the state exactly as it was (docs/tests/run_tests.js checks this). When you add a counter
+ * to the state, update it here in both directions. Rest days come from effZero_ (they can depend on the next unit when nights are joined, so a partner
+ * unit's rest days are recalculated here too).
+ */
+function place_(m, s, ui, p, sign) {
+  var u = m.units[ui], W = m.W, base = p * W, i;
+  var d = u.days;
+  var pf = 0;
+  s.assign[ui] = sign === 1 ? p : -1;                  // set first: a partner's rest days depend on it
+  for (i = 0; i < d.length; i++) {
+    s.work[base + d[i]] = sign === 1 ? u.code : 0;
+    s.occ[u.code * W + d[i]] = sign === 1 ? p : -1;
+    pf += m.pref[base + d[i]];
+  }
+  s.prefTotal += sign * pf;                           // running total, so the cost never has to rescan the rota
+  if (sign === 1) { var zn = effZero_(m, s, ui, p, -1); applyZero_(m, s, ui, p, zn, 1); s.zApp[ui] = zn; }
+  else if (s.zApp[ui]) { applyZero_(m, s, ui, p, s.zApp[ui], -1); s.zApp[ui] = null; }
+  var links = (u.joinNext || []).concat(u.joinPrev || []);   // the unit next to this one, if p holds it, changes its rest days
+  for (i = 0; i < links.length; i++) {
+    var x = links[i];
+    if (s.assign[x] !== p || !s.zApp[x]) continue;
+    applyZero_(m, s, x, p, s.zApp[x], -1);
+    var zx = effZero_(m, s, x, p, -1);
+    applyZero_(m, s, x, p, zx, 1); s.zApp[x] = zx;
+  }
+  if (u.hol) s.hc[p] += sign;                         // holiday shifts held by p (a block spanning several holiday days counts once)
+  var n = d.length;
+  if (u.code === 2) s.nn[p] += sign * n; else if (u.code === 1) s.wd[p] += sign * n; else s.tw[p] += sign;
+  if (u.wid > 0) {
+    var ix = p * (m.nWk + 1) + u.wid, before = s.wk[ix];
+    s.wk[ix] += sign;
+    if (before === 0 && s.wk[ix] > 0) s.wkCount[p]++;
+    else if (before > 0 && s.wk[ix] === 0) s.wkCount[p]--;
+  }
+}
+
+/**
+ * true if person p cannot take unit ui given what is already on the rota (hard rules only): already working that day or on a rest day, leave, rest days
+ * of this unit landing on work or leave, max in a row, tolerances to other shifts (the CIs), joined-run length, and so on. Rules that depend only on the
+ * person and the unit (grade, flags, allowed days) are decided once in buildModel_ (u.ok), not here. Keep every hard rule in validate_ as well: validate_
+ * re-checks the finished rota independently, which is how a bug here is caught.
+ */
+function conflict_(m, s, ui, p) {
+  var u = m.units[ui], d = u.days, z = u.zero, a = u.code, N = m.N, W = m.W, cfg = m.cfg, base = p * W;
+  var i, x, nd = d.length, last = d[nd - 1];
+  var ign = null, pnew = null, pu = -1;                // joined run: the partner unit p already holds
+  if (cfg.zero.nights_joined && (u.joinNext || u.joinPrev)) {
+    var lk = u.joinNext || u.joinPrev;
+    for (i = 0; i < lk.length; i++) if (s.assign[lk[i]] === p) { pu = lk[i]; break; }
+    if (pu >= 0) {
+      z = effZero_(m, s, ui, p, -1); pnew = effZero_(m, s, pu, p, ui); ign = {};
+      (s.zApp[pu] || []).forEach(function (dd) { ign[dd] = (ign[dd] || 0) + 1; });   // the partner's own rest days go away when the run is joined
+      var ovrAny = false;
+      for (i = 0; i < nd; i++) if (m.ovr[(a * m.S + p) * W + d[i]]) ovrAny = true;
+      var stat = {}; u.zero.concat(m.units[pu].zero).forEach(function (dd) { stat[dd] = 1; });
+      var runLen = nd + m.units[pu].days.length, limRun = m.staff[p].maxNights;   // a joined run counts as one run for max_nights_in_row
+      if (!isNaN(limRun) && runLen > limRun) return true;
+      var both = z.concat(pnew);
+      for (i = 0; i < both.length; i++) if (!stat[both[i]] && m.leave[base + both[i]] && !ovrAny) return true;   // leave on a rest day the joined run needs
+    }
+  }
+  for (i = 0; i < nd; i++) {
+    if (s.work[base + d[i]] !== 0) return true;
+    if (s.zero[base + d[i]] - (ign ? (ign[d[i]] || 0) : 0) > 0) return true;
+  }
+  for (i = 0; i < z.length; i++) if (s.work[base + z[i]] !== 0) return true;
+  if (pnew) for (i = 0; i < pnew.length; i++) if (s.work[base + pnew[i]] !== 0) return true;
+  var nm = CODE_NAME[a], tola = numOr_(cfg.tol[nm], 0), CIa = cfg.CI[nm] || [];
+  var lo = Math.max(1, d[0] - tola), hi = Math.min(N, last + tola);
+  if (CIa.indexOf('zero') >= 0) {
+    var exSet = null;
+    if (a === 3 && cfg.friBeforeWeekend && m.fri[d[0]] && d[0] < N) {
+      // a Friday twilight may precede that person's own weekend: ignore the zero days of the coming weekend's day shifts
+      var zp = cfg.zero.weekends; exSet = {};
+      zp.pre.forEach(function (q) { exSet[d[0] + 1 - q] = 1; });
+      zp.post.forEach(function (q) { exSet[d[0] + 2 + q] = 1; });
+    }
+    for (x = lo; x <= hi; x++) {
+      var zv = s.zero[base + x] - (ign ? (ign[x] || 0) : 0);
+      if (exSet && exSet[x]) zv -= s.zwk[base + x];
+      if (zv > 0) return true;
+    }
+  }
+  for (i = 0; i < CIa.length; i++) {
+    var b = CIa[i];
+    if (b !== 'zero' && CODE[b] !== undefined && CODE[b] < a) {
+      for (x = lo; x <= hi; x++) if (s.work[base + x] === CODE[b]) return true;
+    }
+  }
+  // shifts already placed that come later in the allocation order must also not be too close to this one
+  var pdays = pu >= 0 ? m.units[pu].days : null;
+  for (var bcode = a; bcode <= 3; bcode++) {
+    var bn = CODE_NAME[bcode], tolb = numOr_(cfg.tol[bn], 0), CIb = cfg.CI[bn] || [];
+    var chk = [];
+    if (CIb.indexOf('zero') >= 0) chk = chk.concat(z, pnew || []);
+    if (CIb.indexOf(nm) >= 0) chk = chk.concat(d);
+    var exFri = (bcode === 3 && a === 1 && cfg.friBeforeWeekend && d[0] > 1 && m.fri[d[0] - 1]) ? d[0] - 1 : -1;
+    for (i = 0; i < chk.length; i++) {
+      var l2 = Math.max(1, chk[i] - tolb), h2 = Math.min(N, chk[i] + tolb);
+      for (x = l2; x <= h2; x++) if (s.work[base + x] === bcode && x !== exFri && !(pdays && bcode === 2 && pdays.indexOf(x) >= 0)) return true;
+    }
+  }
+  return false;
+}
+
+// "take the mean": people exempt from a shift type are credited with an average share of it
+function credit_(m, x, flag, ttm) {
+  var S = m.S, out = new Float64Array(S), i, sx = 0, sw = 0, anyEx = false, allEx = true;
+  for (i = 0; i < S; i++) { if (!flag[i]) anyEx = true; else { allEx = false; sx += x[i]; sw += m.wte[i]; } }
+  if (!anyEx || allEx || ttm !== true) return out;
+  var mu = sx / sw;
+  for (i = 0; i < S; i++) if (!flag[i]) out[i] = m.wte[i] * mu;
+  return out;
+}
+function ssDev_(m, eff) {
+  var S = m.S, i, se = 0, sw = 0, tot = 0;
+  for (i = 0; i < S; i++) { se += eff[i]; sw += m.wte[i]; }
+  var mu = se / sw;
+  for (i = 0; i < S; i++) { var r = eff[i] / m.wte[i] - mu; tot += m.wte[i] * r * r; }
+  return tot;
+}
+function addArr_(m) {
+  var out = new Float64Array(m.S);
+  for (var a = 1; a < arguments.length; a++) for (var i = 0; i < m.S; i++) out[i] += arguments[a][i];
+  return out;
+}
+
+/**
+ * The fairness cost the search minimises (lower is better). weights: w[0] weight_hours, w[1] weight_weekends, w[2] weight_shift_types, w[3] weight_friday_twilight,
+ * w[4] weight_splits, w[5] weight_requests, w[6] weight_preferences, w[7] weight_public_holidays, w[8] weight_fy2_split. Terms: hours per WTE spread (c1), weekends
+ * per WTE (c2), each shift type per WTE (c3), 1e6 per unfilled unit, a bonus for the Friday twilight going to that weekend's worker, a charge for splits nobody
+ * needed, a reward per honoured request, prefer-off days worked, extra public-holiday shifts, and the FY2 before/after-changeover split. People who are not on a
+ * rota get the mean for it (credit_, the take_the_mean setting) so skipping nights is not rewarded. With parts = true it returns the terms separately.
+ * It is recalculated in full on every move (nothing is incremental), so keep new terms cheap.
+ */
+function cost_(m, s, parts) {
+  var S = m.S, h = m.cfg.hours, ttm = m.cfg.ttm, fl = m.fl, i;
+  var hn = new Float64Array(S), hw = new Float64Array(S), ht = new Float64Array(S);
+  for (i = 0; i < S; i++) { hn[i] = s.nn[i] * h.nights; hw[i] = s.wd[i] * h.weekends; ht[i] = s.tw[i] * h.twilights; }
+  var effH = addArr_(m, hn, hw, ht, credit_(m, hn, fl.nights, ttm.nights), credit_(m, hw, fl.weekends, ttm.weekends), credit_(m, ht, fl.twilights, ttm.twilights));
+  var effW = addArr_(m, s.wkCount, credit_(m, s.wkCount, m.doesWk, ttm.weekends));
+  var c1 = ssDev_(m, effH), c2 = ssDev_(m, effW);
+  var c3 = ssDev_(m, addArr_(m, s.nn, credit_(m, s.nn, fl.nights, ttm.nights))) +
+           ssDev_(m, addArr_(m, s.tw, credit_(m, s.tw, fl.twilights, ttm.twilights))) +
+           ssDev_(m, addArr_(m, s.wd, credit_(m, s.wd, fl.weekends, ttm.weekends)));
+  var unfilled = 0, U = m.units.length;
+  for (i = 0; i < U; i++) if (s.act[i] && s.assign[i] < 0) unfilled++;
+  var kept = 0, W = m.W, fp = m.friPairs;
+  for (i = 0; i < fp.length; i++) { var a = s.occ[3 * W + fp[i]], b = s.occ[W + fp[i] + 1]; if (a >= 0 && a === b) kept++; }
+  // split blocks (weekend nights, weekend days, weekday nights): penalised unless someone on the split needs it
+  var nSplit = 0, nUnreq = 0, B = m.blocks.length;
+  for (var bi = 0; bi < B; bi++) {
+    var oo = s.opt[bi]; if (oo === 0) continue;
+    var blk = m.blocks[bi]; if (blk.kind === 'twi') continue;
+    nSplit++;
+    var us = blk.units[oo], req = false;
+    for (var jj = 0; jj < us.length; jj++) { var pp = s.assign[us[jj]]; if (pp >= 0 && (m.needs[bi][pp] || (!m.cfg.splitsPenalisedForRequests && m.units[us[jj]].reqP && m.units[us[jj]].reqP[pp]))) { req = true; break; } }
+    if (!req) nUnreq++;
+  }
+  var met = 0, rf = m.reqFeas, Wq = m.W;
+  for (i = 0; i < rf.length; i++) if (s.work[rf[i].p * Wq + rf[i].d] === rf[i].code) met++;
+  var w = m.cfg.weights;
+  var holEx = 0;
+  if (m.nHol) for (i = 0; i < S; i++) if (s.hc[i] > 1) holEx += s.hc[i] - 1;
+  // FY2s: hours before the changeover should be the same share of their total as the days before the changeover are of the rota
+  // (squared miss per WTE, the same scale as weight_hours); only worked out when the weight is on and there is a changeover
+  var fy2 = 0, fy2Shares = null;
+  if ((w[8] > 0 || parts) && m.cfg.hasFy2Change && m.fy2Last > 0 && m.fy2Last < m.N) {
+    var share = m.fy2Last / m.N;
+    if (parts) fy2Shares = [];
+    for (i = 0; i < S; i++) if (m.staff[i].grade === 'FY2') {
+      var preH = 0, allH = 0;
+      for (var dd = 1; dd <= m.N; dd++) {
+        var cd = s.work[i * m.W + dd]; if (!cd) continue;
+        var hh = cd === 2 ? h.nights : (cd === 1 ? h.weekends : h.twilights);
+        allH += hh; if (dd <= m.fy2Last) preH += hh;
+      }
+      var dv = preH - allH * share; fy2 += dv * dv / m.wte[i];
+      if (parts) fy2Shares.push({ name: m.staff[i].name, pre: allH ? preH / allH : 0 });
+    }
+  }
+  var tot = w[8] * fy2 + w[7] * holEx + w[0] * c1 + w[1] * c2 + w[2] * c3 + 1e6 * unfilled - w[3] * kept + w[4] * nUnreq - w[5] * met + w[6] * s.prefTotal / 100;
+  return parts ? { fy2Split: fy2, fy2Shares: fy2Shares, total: tot, hours: c1, weekends: c2, shiftTypes: c3, unfilled: unfilled, fridayTwilightWithWeekend: kept, splitBlocks: nSplit, unrequiredSplits: nUnreq, requestsMet: met, preferenceUnits: s.prefTotal / 100, holidayExcess: holEx } : tot;
+}
+
+// =============================================================== build and improve
+function activeUnits_(m, s) { var r = []; for (var i = 0; i < m.units.length; i++) if (s.act[i]) r.push(i); return r; }
+
+/**
+ * Greedy first draft: place requests first, then every active unit (by shift type, then fewest eligible people) on whoever gives the lowest cost.
+ */
+function construct_(m, s) {
+  // requests first: put each requester on the whole-block unit that covers their day, if nothing blocks it
+  m.reqFeas.forEach(function (rq) {
+    var opt0 = m.blocks[rq.block].units[0];
+    for (var jx = 0; jx < opt0.length; jx++) {
+      var uu = opt0[jx], U = m.units[uu];
+      if (U.days.indexOf(rq.d) >= 0 && U.ok[rq.p] && s.assign[uu] < 0 && !conflict_(m, s, uu, rq.p)) { place_(m, s, uu, rq.p, 1); break; }
+    }
+  });
+  var act = activeUnits_(m, s);
+  act.sort(function (a, b) {                          // by shift type, then most constrained first, then date
+    var ua = m.units[a], ub = m.units[b];
+    return (ua.code - ub.code) || (ua.elig.length - ub.elig.length) || (ua.days[0] - ub.days[0]);
+  });
+  act.forEach(function (ui) {
+    if (s.assign[ui] >= 0) return;                      // already placed (a request)
+    var cand = m.units[ui].elig.filter(function (p) { return !conflict_(m, s, ui, p); });
+    if (!cand.length) return;
+    m.rng.shuffle(cand);
+    var best = Infinity, bp = -1;
+    cand.forEach(function (p) {
+      place_(m, s, ui, p, 1); var cc = cost_(m, s); place_(m, s, ui, p, -1);
+      if (cc < best) { best = cc; bp = p; }
+    });
+    if (bp >= 0) place_(m, s, ui, bp, 1);
+  });
+}
+
+// Fill an unfilled unit by putting someone on it, bumping whatever blocks them (up to 2 units),
+// and re-homing the bumped units elsewhere (recursing once). Rolls back if anything can't be re-homed.
+function tryInsert_(m, s, ui, depth, busy) {
+  var u = m.units[ui], lo = u.days[0] - 20, hi = u.days[u.days.length - 1] + 20;
+  var cands = m.units[ui].elig.slice(); m.rng.shuffle(cands);
+  for (var ci = 0; ci < cands.length; ci++) {
+    var p = cands[ci], ejected = [], ok = true;
+    while (conflict_(m, s, ui, p)) {
+      var near = [];
+      for (var x = 0; x < m.units.length; x++) {
+        if (s.act[x] && s.assign[x] === p && x !== ui && busy.indexOf(x) < 0) {
+          var ux = m.units[x];
+          if (ux.days[ux.days.length - 1] >= lo && ux.days[0] <= hi) near.push(x);
+        }
+      }
+      if (!near.length) { ok = false; break; }
+      var bx = near[0];
+      near.forEach(function (y) { if (Math.abs(m.units[y].days[0] - u.days[0]) < Math.abs(m.units[bx].days[0] - u.days[0])) bx = y; });
+      place_(m, s, bx, p, -1); ejected.push(bx);
+      if (ejected.length > 2) { ok = false; break; }
+    }
+    if (ok && !conflict_(m, s, ui, p)) {
+      place_(m, s, ui, p, 1);
+      var allok = true;
+      for (var e = 0; e < ejected.length; e++) {
+        var ex = ejected[e], best = Infinity, bq = -1, el = m.units[ex].elig;
+        for (var qi = 0; qi < el.length; qi++) {
+          var q = el[qi];
+          if (q !== p && !conflict_(m, s, ex, q)) {
+            place_(m, s, ex, q, 1); var cc = cost_(m, s); place_(m, s, ex, q, -1);
+            if (cc < best) { best = cc; bq = q; }
+          }
+        }
+        if (bq >= 0) place_(m, s, ex, bq, 1);
+        else if (depth > 1 && tryInsert_(m, s, ex, depth - 1, busy.concat([ui]))) { /* re-homed by recursion */ }
+        else { allok = false; break; }
+      }
+      if (allok) return true;
+      ejected.forEach(function (y) { if (s.assign[y] >= 0) place_(m, s, y, s.assign[y], -1); });
+      place_(m, s, ui, p, -1);
+    }
+    ejected.forEach(function (y) { if (s.assign[y] < 0 && !conflict_(m, s, y, p)) place_(m, s, y, p, 1); });
+  }
+  return false;
+}
+
+/**
+ * Fill any unit left empty: tryInsert_ puts a person on it, bumping and re-homing whatever blocks them (rolling back if it cannot).
+ */
+function repair_(m, s) {
+  for (var ui = 0; ui < m.units.length; ui++) if (s.act[ui] && s.assign[ui] < 0) tryInsert_(m, s, ui, 2, []);
+}
+
+function accept_(m, nw, cur, T) { return nw <= cur || m.rng() < Math.exp((cur - nw) / T); }
+
+/**
+ * Simulated annealing over the draft. Moves: honour an unmet request, reassign a unit, swap two people, change how a block is split. A move is applied with
+ * place_ (and undone with place_ if rejected, via accept_). The schedule follows whichever is further on, the iteration count or the time budget, so the run
+ * always ends inside the Apps Script limit.
+ */
+function anneal_(m, s, iters, budgetMs, t0, t1) {
+  var rng = m.rng, started = Date.now(), cur = cost_(m, s), it, i;
+  var multi = [];
+  m.blocks.forEach(function (b, bi) { if (b.units.length > 1) multi.push(bi); });
+  var limited = [];
+  m.staff.forEach(function (st, p) { if (!isNaN(st.maxNights) || !isNaN(st.maxWdays) || !isNaN(st.maxWkNights)) limited.push(p); });
+  var byCode = [[], [], [], []];
+  var act = [];
+  var fraction = 0;
+  for (it = 1; it <= iters; it++) {
+    if (it % 200 === 1) {                               // schedule follows whichever is further on: iterations or clock
+      fraction = Math.max(it / iters, (Date.now() - started) / budgetMs);
+      if (fraction >= 1) break;
+    }
+    if (it % 500 === 1 && s.act.some(function (v, ui) { return v && s.assign[ui] < 0; })) { repair_(m, s); cur = cost_(m, s); }
+    var T = t0 * Math.pow(t1 / t0, fraction);
+    var r = rng();
+    act = activeUnits_(m, s);
+    if (m.reqFeas.length && rng() < 0.08) {             // --- try to honour a request that is not met yet
+      var rq = rng.pick(m.reqFeas);
+      if (s.work[rq.p * m.W + rq.d] === rq.code) continue;
+      var rb = m.blocks[rq.block], rOpts = [];
+      for (i = 0; i < rb.units.length; i++) for (var jx = 0; jx < rb.units[i].length; jx++) {
+        var cu = rb.units[i][jx];
+        if (m.units[cu].days.indexOf(rq.d) >= 0 && m.units[cu].ok[rq.p]) rOpts.push([i, cu]);
+      }
+      if (!rOpts.length) continue;
+      var ch = rng.pick(rOpts), no2 = ch[0], fu = ch[1], oo2 = s.opt[rq.block];
+      if (no2 === oo2) {                                // same split: the requester takes that unit
+        var old2 = s.assign[fu];
+        if (old2 >= 0) place_(m, s, fu, old2, -1);
+        if (conflict_(m, s, fu, rq.p)) { if (old2 >= 0) place_(m, s, fu, old2, 1); continue; }
+        place_(m, s, fu, rq.p, 1);
+        var nw4 = cost_(m, s);
+        if (accept_(m, nw4, cur, T)) cur = nw4;
+        else { place_(m, s, fu, rq.p, -1); if (old2 >= 0) place_(m, s, fu, old2, 1); }
+        continue;
+      }
+      var oldU = rb.units[oo2], newU = rb.units[no2];   // different split: switch the block, requester forced onto their unit
+      var saved2 = oldU.map(function (u) { return s.assign[u]; });
+      oldU.forEach(function (u, k) { if (saved2[k] >= 0) place_(m, s, u, saved2[k], -1); s.act[u] = 0; });
+      newU.forEach(function (u) { s.act[u] = 1; });
+      s.opt[rq.block] = no2;
+      var placed2 = [], ok2 = true;
+      if (conflict_(m, s, fu, rq.p)) ok2 = false; else { place_(m, s, fu, rq.p, 1); placed2.push(fu); }
+      for (i = 0; ok2 && i < newU.length; i++) {
+        var nu2 = newU[i]; if (nu2 === fu) continue;
+        var cands2 = m.units[nu2].elig, got = false;
+        for (var tr = 0; tr < 8 && cands2.length && !got; tr++) {
+          var pick2 = rng.pick(cands2);
+          if (!conflict_(m, s, nu2, pick2)) { place_(m, s, nu2, pick2, 1); placed2.push(nu2); got = true; }
+        }
+        if (!got) ok2 = false;
+      }
+      if (ok2) { var nw5 = cost_(m, s); if (accept_(m, nw5, cur, T)) { cur = nw5; continue; } }
+      placed2.forEach(function (u) { place_(m, s, u, s.assign[u], -1); });
+      newU.forEach(function (u) { s.act[u] = 0; });
+      oldU.forEach(function (u) { s.act[u] = 1; });
+      s.opt[rq.block] = oo2;
+      oldU.forEach(function (u, k) { if (saved2[k] >= 0) place_(m, s, u, saved2[k], 1); });
+      continue;
+    }
+    if (r < 0.45) {                                     // --- reassign one unit
+      var ui = rng.pick(act), el = m.units[ui].elig;
+      if (!el.length) continue;
+      var p = rng.pick(el), old = s.assign[ui];
+      if (p === old) continue;
+      if (old >= 0) place_(m, s, ui, old, -1);
+      if (conflict_(m, s, ui, p)) { if (old >= 0) place_(m, s, ui, old, 1); continue; }
+      place_(m, s, ui, p, 1);
+      var nw = cost_(m, s);
+      if (accept_(m, nw, cur, T)) cur = nw;
+      else { place_(m, s, ui, p, -1); if (old >= 0) place_(m, s, ui, old, 1); }
+    } else if (r < 0.8) {                               // --- swap the people on two units of the same type
+      var code = 1 + rng.int(3);
+      var pool = act.filter(function (u) { return m.units[u].code === code; });
+      if (pool.length < 2) continue;
+      var a = rng.pick(pool), b = rng.pick(pool);
+      if (a === b) continue;
+      var pa = s.assign[a], pb = s.assign[b];
+      if (pa === pb || pa < 0 || pb < 0) continue;
+      if (!(m.units[a].ok[pb] && m.units[b].ok[pa])) continue;
+      place_(m, s, a, pa, -1); place_(m, s, b, pb, -1);
+      var good = false;
+      if (!conflict_(m, s, a, pb)) {
+        place_(m, s, a, pb, 1);
+        if (!conflict_(m, s, b, pa)) { place_(m, s, b, pa, 1); good = true; } else place_(m, s, a, pb, -1);
+      }
+      if (good) {
+        var nw2 = cost_(m, s);
+        if (accept_(m, nw2, cur, T)) { cur = nw2; continue; }
+        place_(m, s, a, pb, -1); place_(m, s, b, pa, -1);
+      }
+      place_(m, s, a, pa, 1); place_(m, s, b, pb, 1);
+    } else if (multi.length) {                          // --- change how a block is split
+      var bi = rng.pick(multi), blk = m.blocks[bi], oo = s.opt[bi];
+      var opts = []; for (i = 0; i < blk.units.length; i++) if (i !== oo) opts.push(i);
+      var no = rng.pick(opts), oldUnits = blk.units[oo], newUnits = blk.units[no];
+      var saved = oldUnits.map(function (u) { return s.assign[u]; });
+      oldUnits.forEach(function (u, k) { if (saved[k] >= 0) place_(m, s, u, saved[k], -1); s.act[u] = 0; });
+      newUnits.forEach(function (u) { s.act[u] = 1; });
+      s.opt[bi] = no;
+      var placed = [], ok = true, prev = saved.filter(function (v) { return v >= 0; });
+      for (i = 0; i < newUnits.length; i++) {
+        var nu = newUnits[i], cands = m.units[nu].elig, pref = [];
+        if (limited.length && rng() < 0.5) pref = limited.filter(function (q) { return m.units[nu].ok[q]; });
+        if (prev.length && rng() < 0.5) { var pp = prev.filter(function (q) { return m.units[nu].ok[q]; }); if (pp.length) pref = pp; }
+        var pl = pref.length ? pref : cands;
+        if (!pl.length) { ok = false; break; }
+        var pick = rng.pick(pl);
+        if (conflict_(m, s, nu, pick)) { ok = false; break; }
+        place_(m, s, nu, pick, 1); placed.push(nu);
+      }
+      if (ok) { var nw3 = cost_(m, s); if (accept_(m, nw3, cur, T)) { cur = nw3; continue; } }
+      placed.forEach(function (u) { place_(m, s, u, s.assign[u], -1); });
+      newUnits.forEach(function (u) { s.act[u] = 0; });
+      oldUnits.forEach(function (u) { s.act[u] = 1; });
+      s.opt[bi] = oo;
+      oldUnits.forEach(function (u, k) { if (saved[k] >= 0) place_(m, s, u, saved[k], 1); });
+    }
+  }
+  return cur;
+}
+
+/**
+ * Runs restarts (construct_, repair_, anneal_, repair_) and keeps the cheapest state. Returns an empty state when there is nothing to allocate (DOC only).
+ */
+function solve_(m, log) {
+  var cfg = m.cfg, best = null, bestCost = Infinity;
+  if (!m.units.length) { m.rng = makeRng_(cfg.seed); return newState_(m); }   // nothing to allocate (e.g. DOC only)
+  m.rng = makeRng_(cfg.seed);
+  var perRestart = (cfg.timeLimit * 1000) / cfg.restarts;
+  for (var r = 1; r <= cfg.restarts; r++) {
+    if (log) log('Restart ' + r + ' of ' + cfg.restarts + '...');
+    var s = newState_(m);
+    construct_(m, s);
+    repair_(m, s);
+    anneal_(m, s, cfg.iters, perRestart, 300, 1);
+    repair_(m, s);
+    var cc = cost_(m, s);
+    if (cc < bestCost) { best = s; bestCost = cc; }
+  }
+  return best;
+}
+
+// =============================================================== outputs and checks
+function longestRun_(m, s, p, code) {
+  var best = 0, run = 0;
+  for (var d = 1; d <= m.N; d++) { if (s.work[p * m.W + d] === code) { run++; if (run > best) best = run; } else run = 0; }
+  return best;
+}
+
+function colLetter_(i) { var t = ''; i++; while (i > 0) { var r = (i - 1) % 26; t = String.fromCharCode(65 + r) + t; i = Math.floor((i - 1) / 26); } return t; }
+
+function outName_(m, p, d) {                              // FY2 rows read as the numbered new FY2 (new_FY2 1, new_FY2 2, in fixed_availability order) from the changeover day on
+  var st = m.staff[p];
+  return (m.cfg.fy2Label && m.cfg.hasFy2Change && st.grade === 'FY2' && d > m.fy2Last) ? m.cfg.fy2Label + ' ' + m.fy2No[p] : st.name;
+}
+/**
+ * Turns the state into the sheet values: rota (rota_output rows) and summary (fairness_summary), with the columns the include list asks for, zero as cell
+ * references when zero_as_cell_references is on, and FY2 rows renamed (outName_) after the changeover.
+ */
+function makeOutputs_(m, s, doc) {
+  var N = m.N, W = m.W, S = m.S, h = m.cfg.hours, d, p;
+  var on = m.cfg.outName, shiftOn = m.cfg.on, zeroOn = m.cfg.zeroOn;
+  // rota_output columns: only the shifts that are listed in shift_types_to_include get a column
+  var head = ['date', 'DOTW', 'day_num'], cols = {};
+  [['nights', 2], ['weekends', 1], ['twilights', 3]].forEach(function (x) { if (shiftOn[x[0]]) { cols[x[0]] = head.length; head.push(on[x[0]]); } });
+  if (doc) { cols.doc = head.length; head.push(on.doc); }
+  if (zeroOn) { cols.zero = head.length; head.push(on.zero); }
+  var rota = [head];
+  // zero (rest-day) column as cell references: each person on a rest day is a link to the rota_output cell of the shift that causes it,
+  // the first day of their piece of a block for the days before it, the last day for the days after it. A split block gives each person
+  // their own piece, so each rest day points at the right person; a person with two causes on one day keeps the nearer one.
+  var zeroRef = null;
+  if (zeroOn && m.cfg.zeroRefs) {
+    zeroRef = {};
+    var shiftKey = { 1: 'weekends', 2: 'nights', 3: 'twilights' };
+    for (var ui = 0; ui < m.units.length; ui++) {
+      var un = m.units[ui], pu = s.assign[ui];
+      if (!s.act[ui] || pu < 0) continue;
+      var first = un.days[0], lastd = un.days[un.days.length - 1], colU = cols[shiftKey[un.code]];
+      if (colU === undefined) continue;
+      (s.zApp[ui] || un.zero).forEach(function (z) {
+        var cause = z < first ? first : (z > lastd ? lastd : (z - first <= lastd - z ? first : lastd));
+        var key = z + ':' + pu, dist = Math.abs(z - cause);
+        if (!zeroRef[key] || dist < zeroRef[key].dist) zeroRef[key] = { dist: dist, ref: colLetter_(colU) + (cause + 1) };
+      });
+    }
+  }
+  for (d = 1; d <= N; d++) {
+    var by = { 1: [], 2: [], 3: [] }, zr = [];
+    for (p = 0; p < S; p++) {
+      var w = s.work[p * W + d]; if (w) by[w].push(outName_(m, p, d));
+      if (s.zero[p * W + d] > 0) zr.push(zeroRef ? (zeroRef[d + ':' + p] ? zeroRef[d + ':' + p].ref : '"' + outName_(m, p, d) + '"') : outName_(m, p, d));
+    }
+    var row = [dayStr_(m.startDay + d - 1), DAY_NAMES[m.dow[d] - 1], d];
+    if (shiftOn.nights) row.push(m.sister[d] ? 'sister rota' : by[2].join(', '));
+    if (shiftOn.weekends) row.push(by[1].join(', '));
+    if (shiftOn.twilights) row.push(by[3].join(', '));
+    if (doc) row.push(doc.doc[d] >= 0 ? outName_(m, doc.doc[d], d) : '');
+    if (zeroOn) row.push(zeroRef ? (zr.length ? '=' + zr.join('&", "&') : '') : zr.join(', '));
+    rota.push(row);
+  }
+  // fairness_summary: columns for a shift that is off are left out (when all three are on the layout is unchanged)
+  var anyHours = shiftOn.nights || shiftOn.weekends || shiftOn.twilights, anyWk = shiftOn.nights || shiftOn.weekends;
+  var sc = [
+    ['staff_name', true, function (p, st) { return st.name; }],
+    ['WTE', true, function (p, st) { return st.wte; }],
+    ['nights', shiftOn.nights, function (p) { return s.nn[p]; }],
+    ['weekend_day_shifts', shiftOn.weekends, function (p) { return s.wd[p]; }],
+    ['twilights', shiftOn.twilights, function (p) { return s.tw[p]; }],
+    ['weekends_worked', anyWk, function (p) { return s.wkCount[p]; }],
+    ['total_hours', anyHours, function (p) { return s.nn[p] * h.nights + s.wd[p] * h.weekends + s.tw[p] * h.twilights; }],
+    ['hours_per_WTE', anyHours, function (p, st) { return Math.round((s.nn[p] * h.nights + s.wd[p] * h.weekends + s.tw[p] * h.twilights) / st.wte * 10) / 10; }],
+    ['weekends_per_WTE', anyWk, function (p, st) { return Math.round(s.wkCount[p] / st.wte * 100) / 100; }],
+    ['nights_per_WTE', shiftOn.nights, function (p, st) { return Math.round(s.nn[p] / st.wte * 100) / 100; }],
+    ['longest_night_run', shiftOn.nights, function (p) { return longestRun_(m, s, p, 2); }],
+    ['longest_weekend_day_run', shiftOn.weekends, function (p) { return longestRun_(m, s, p, 1); }],
+    ['max_nights_in_row', shiftOn.nights, function (p, st) { return isNaN(st.maxNights) ? '' : st.maxNights; }],
+    ['max_weekend_nights_in_row', shiftOn.nights, function (p, st) { return isNaN(st.maxWkNights) ? '' : st.maxWkNights; }],
+    ['max_weekend_days_in_row', shiftOn.weekends, function (p, st) { return isNaN(st.maxWdays) ? '' : st.maxWdays; }]
+  ].filter(function (c) { return c[1]; });
+  var summary = [sc.map(function (c) { return c[0]; })];
+  for (p = 0; p < S; p++) summary.push(sc.map(function (c) { return c[2](p, m.staff[p]); }));
+  if (doc) {
+    summary[0].push('DOC_WTE', 'DOC_shifts', 'DOC_per_DOC_WTE');
+    for (p = 0; p < S; p++) summary[p + 1].push(Math.round(doc.w[p] * 100) / 100, doc.cnt[p], doc.w[p] > 0 ? Math.round(doc.cnt[p] / doc.w[p] * 100) / 100 : '');
+  }
+  return { rota: rota, summary: summary, cols: cols, docCol: doc ? cols.doc : -1 };
+}
+
+// ---- DOC: Mon-Fri only, after everything else, balanced on DOC shifts per DOC WTE; no tolerance, no rest days
+function docWte_(st) {
+  if (!st.doc) return 0;
+  var f = st.docDays.filter(Boolean).length / 5;
+  return Math.min(f, st.wte);
+}
+function docEligible_(m, s, p, d) {
+  var st = m.staff[p];
+  return st.doc && m.grid.DOC[m.gstart[p]][d - 1] && st.docDays[m.dow[d] - 1] && !m.leave[p * m.W + d] && s.work[p * m.W + d] !== 2 && s.zero[p * m.W + d] === 0;
+}
+/**
+ * DOC allocation, after everything else (DOC is not part of the annealing). Pass 1: the day's twilight person if eligible (public holidays: always);
+ * pass 2: gaps to the lowest DOC per DOC WTE; pass 3: rebalance. Eligibility is docEligible_ (flags, leave, nights, rest days, and the DOC start-up bar).
+ */
+function docPass_(m, s) {
+  if (!m.cfg.docOn) return null;
+  var N = m.N, W = m.W, S = m.S, d, p, b;
+  var doc = new Int16Array(W).fill(-1), fixed = new Uint8Array(W), cnt = new Float64Array(S);
+  var w = m.staff.map(docWte_);
+  var info = { first: 0, second: 0, moved: 0, holiday: 0, unfilled: [] };
+  // pass 1: the twilight person, if eligible; on public holidays always the twilight person
+  for (d = 1; d <= N; d++) {
+    if (m.dow[d] > 5) continue;
+    var tp = s.occ[3 * W + d];
+    if (tp < 0) continue;
+    if (m.hol[d]) { doc[d] = tp; fixed[d] = 1; cnt[tp]++; info.holiday++; }
+    else if (docEligible_(m, s, tp, d)) { doc[d] = tp; cnt[tp]++; info.first++; }
+  }
+  // pass 2: gaps go to whoever has the lowest DOC per DOC WTE
+  for (d = 1; d <= N; d++) {
+    if (m.dow[d] > 5 || doc[d] >= 0) continue;
+    var best = -1, bv = 0;
+    for (p = 0; p < S; p++) {
+      if (w[p] <= 0 || !docEligible_(m, s, p, d)) continue;
+      var v = cnt[p] / w[p];
+      if (best < 0 || v < bv - 1e-12) { best = p; bv = v; }
+    }
+    if (best >= 0) { doc[d] = best; cnt[best]++; info.second++; }
+    else info.unfilled.push(dayStr_(m.startDay + d - 1));
+  }
+  // pass 3: rebalance - move a (non-holiday) DOC to someone else while that lowers the spread of DOC per DOC WTE
+  var cost = function () {
+    var tc = 0, tw = 0, c = 0;
+    for (var i = 0; i < S; i++) if (w[i] > 0) { tc += cnt[i]; tw += w[i]; }
+    if (tw <= 0) return 0;
+    var R = tc / tw;
+    for (var j = 0; j < S; j++) if (w[j] > 0) c += w[j] * Math.pow(cnt[j] / w[j] - R, 2);
+    return c;
+  };
+  for (var sweep = 0; sweep < 200; sweep++) {
+    var improved = false;
+    for (d = 1; d <= N; d++) {
+      if (m.dow[d] > 5 || doc[d] < 0 || fixed[d]) continue;
+      var a = doc[d], cur = cost(), bestB = -1, bestC = cur - 1e-9;
+      if (w[a] <= 0) continue;
+      for (b = 0; b < S; b++) {
+        if (b === a || w[b] <= 0 || !docEligible_(m, s, b, d)) continue;
+        cnt[a]--; cnt[b]++;
+        var c2 = cost();
+        cnt[a]++; cnt[b]--;
+        if (c2 < bestC) { bestC = c2; bestB = b; }
+      }
+      if (bestB >= 0) { cnt[a]--; cnt[bestB]++; doc[d] = bestB; info.moved++; improved = true; }
+    }
+    if (!improved) break;
+  }
+  var ratios = [];
+  for (p = 0; p < S; p++) if (w[p] > 0) ratios.push(cnt[p] / w[p]);
+  var lo = Math.min.apply(null, ratios), hi = Math.max.apply(null, ratios);
+  var covered = 0; for (d = 1; d <= N; d++) if (m.dow[d] <= 5 && doc[d] >= 0) covered++;
+  var weekdays = 0; for (d = 1; d <= N; d++) if (m.dow[d] <= 5) weekdays++;
+  var lines = ['DOC: ' + covered + ' of ' + weekdays + ' weekdays covered. Pass 1 (twilight person): ' + info.first + ' + ' + info.holiday + ' on public holidays; pass 2 (gaps): ' + info.second + '; pass 3 moved ' + info.moved + '.'];
+  if (ratios.length) lines.push('DOC shifts per DOC WTE range from ' + (Math.round(lo * 100) / 100) + ' to ' + (Math.round(hi * 100) / 100) + ' across ' + ratios.length + ' DOC-eligible staff.');
+  else lines.push('DOC is on but nobody has any Monday_doc..Friday_doc flag set to TRUE.');
+  if (info.unfilled.length) lines.push('No DOC cover (nobody eligible) on: ' + info.unfilled.join(', '));
+  return { doc: doc, fixed: fixed, cnt: cnt, w: w, info: info, lines: lines };
+}
+function validateDoc_(m, s, dp) {
+  var problems = [];
+  if (!dp) return problems;
+  for (var d = 1; d <= m.N; d++) {
+    if (dp.doc[d] < 0) continue;
+    if (m.dow[d] > 5) problems.push(dayStr_(m.startDay + d - 1) + ': DOC on a weekend');
+    else if (!dp.fixed[d] && !docEligible_(m, s, dp.doc[d], d)) problems.push(m.staff[dp.doc[d]].name + ' is on DOC but not eligible that day (' + dayStr_(m.startDay + d - 1) + ')');
+  }
+  return problems;
+}
+
+/**
+ * Independent re-check of the finished rota against every hard rule (written separately from conflict_ on purpose). Returns a list of plain-English problems.
+ * If you change a hard rule, change it here too.
+ */
+function validate_(m, s) {
+  var problems = [], N = m.N, W = m.W, tol = m.cfg.tol, p, d, x;
+  // rest days: nobody works a rest day of a shift they hold, and the running rest-day counts match a fresh count
+  var zchk = new Int16Array(m.S * W);
+  for (var vu = 0; vu < m.units.length; vu++) {
+    var vp = s.assign[vu]; if (!s.act[vu] || vp < 0) continue;
+    var zl = effZero_(m, s, vu, vp, -1);
+    for (x = 0; x < zl.length; x++) {
+      zchk[vp * W + zl[x]]++;
+      if (s.work[vp * W + zl[x]] !== 0) problems.push(m.staff[vp].name + ' is working on a rest day (' + dayStr_(m.startDay + zl[x] - 1) + ')');
+    }
+  }
+  for (x = 0; x < zchk.length; x++) if (zchk[x] !== s.zero[x]) { problems.push('internal check: rest-day count differs for ' + m.staff[Math.floor(x / W)].name + ' on ' + dayStr_(m.startDay + (x % W) - 1)); break; }
+  for (p = 0; p < m.S; p++) {
+    var st = m.staff[p], base = p * W;
+    for (d = 1; d <= N; d++) if (m.leave[base + d] && s.work[base + d] > 0 && !m.ovr[(s.work[base + d] * m.S + p) * W + d]) problems.push(st.name + ' is working on a leave day (' + dayStr_(m.startDay + d - 1) + ')');
+    var effWk = isNaN(st.maxWkNights) ? st.maxNights : st.maxWkNights;
+    for (d = 1; d <= N; d++) {                          // each run of nights is checked against the weekday or weekend limit
+      if (s.work[base + d] !== 2 || (d > 1 && s.work[base + d - 1] === 2)) continue;
+      var e = d; while (e < N && s.work[base + e + 1] === 2) e++;
+      var lim = m.dow[d] <= 4 ? st.maxNights : effWk;
+      if (!isNaN(lim) && e - d + 1 > lim) problems.push(st.name + ' exceeds max ' + (m.dow[d] <= 4 ? 'weekday' : 'weekend') + ' nights in a row (' + dayStr_(m.startDay + d - 1) + ')');
+    }
+    if (!isNaN(st.maxWdays) && longestRun_(m, s, p, 1) > st.maxWdays) problems.push(st.name + ' exceeds max weekend days in a row');
+    for (d = 1; d <= N; d++) {
+      if (s.work[base + d] !== 2) continue;
+      var al = m.dow[d] <= 4 ? st.wdNightsAllowed : st.wkNightsAllowed;
+      if (al.length && al.indexOf(m.dow[d]) < 0) problems.push(st.name + ' is on nights on a day they cannot do (' + dayStr_(m.startDay + d - 1) + ')');
+    }
+    for (d = 1; d <= N; d++) {
+      if (s.work[base + d] !== 3) continue;
+      for (x = Math.max(1, d - tol.twilights); x <= Math.min(N, d + tol.twilights); x++)
+        if (s.work[base + x] === 2) { problems.push(st.name + ' has a twilight too close to nights, ' + dayStr_(m.startDay + d - 1)); break; }
+    }
+  }
+  for (d = 1; d <= N; d++) {
+    var need = (m.dow[d] >= 6 ? [1, 2] : [2, 3]).filter(function (c) { return m.cfg.on[CODE_NAME[c]]; });
+    need.forEach(function (code) {
+      if (code === 2 && m.sister[d]) return;
+      var n = 0; for (var q = 0; q < m.S; q++) if (s.work[q * W + d] === code) n++;
+      if (n !== 1) problems.push(dayStr_(m.startDay + d - 1) + ': ' + n + ' people on ' + CODE_NAME[code]);
+    });
+  }
+  return problems;
+}
+
+// every request, with its outcome: honoured / not honoured / not possible (and why)
+function requestReport_(m, s) {
+  var lines = [], made = new Array(m.S).fill(0), got = new Array(m.S).fill(0), met = 0, total = 0, unmet = [], items = [];
+  m.reqs.forEach(function (r) {
+    total++;
+    var what = r.date + ' ' + r.typeName + ' - ' + r.name + ': ';
+    if (r.p >= 0) made[r.p]++;
+    if (!r.feasible) { var t = what + 'not possible: ' + r.reason; lines.push(t); unmet.push(t); items.push({ r: r, msg: 'not possible - ' + r.reason }); return; }
+    if (s.work[r.p * m.W + r.d] === r.code) { met++; got[r.p]++; lines.push(what + 'honoured'); }
+    else {
+      var rivals = m.reqs.filter(function (o) { return o !== r && o.d === r.d && o.code === r.code && o.p >= 0; }).map(function (o) { return o.name; });
+      var why = rivals.length ? 'only one person can work this shift and ' + rivals.join(', ') + ' also asked for it'
+                              : 'clashes with other rota rules, rest days or another request (or fairness outweighed it - raise weight_requests)';
+      var t2 = what + 'not honoured: ' + why; lines.push(t2); unmet.push(t2);
+      items.push({ r: r, msg: 'not honoured - ' + (rivals.length ? rivals.join(', ') + ' also asked for the same shift and only one person can work it' : why) });
+    }
+  });
+  // one line per person / shift type / cause, with runs of consecutive days merged (e.g. "Tan, nights, 2027-03-26 to 2027-03-28: ...")
+  items.sort(function (a, b) { return (a.r.name < b.r.name ? -1 : a.r.name > b.r.name ? 1 : 0) || (a.r.code - b.r.code) || (a.r.d - b.r.d); });
+  var groups = [];
+  items.forEach(function (it) {
+    var g = groups.length ? groups[groups.length - 1] : null;
+    if (g && g.name === it.r.name && g.code === it.r.code && g.msg === it.msg && it.r.d - g.lastD <= 1) { g.last = it.r.date; g.lastD = it.r.d; }
+    else groups.push({ name: it.r.name, type: it.r.typeName, code: it.r.code, msg: it.msg, first: it.r.date, last: it.r.date, lastD: it.r.d });
+  });
+  var summary = ['Positive work requests: ' + met + ' of ' + total + ' honoured.'];
+  groups.forEach(function (g) { summary.push(' - ' + g.name + ', ' + g.type + ', ' + g.first + (g.last !== g.first ? ' to ' + g.last : '') + ': ' + g.msg); });
+  if (!groups.length && total) summary.push(' - every request was honoured.');
+  return { total: total, met: met, lines: lines, unmet: unmet, made: made, got: got, summary: summary };
+}
+
+// 'prefer off' days (0 < value < 1) that were rostered anyway, one line per person / shift type / run of days
+function preferenceReport_(m, s) {
+  var W = m.W, N = m.N, total = 0, worked = 0, perPerson = new Array(m.S).fill(0), groups = [], p, d;
+  for (p = 0; p < m.S; p++) {
+    var last = null;
+    for (d = 1; d <= N; d++) {
+      var pv = m.pref[p * W + d];
+      if (pv > 0) total++;
+      var code = s.work[p * W + d];
+      if (pv > 0 && code > 0) {
+        worked++; perPerson[p]++;
+        if (last && last.code === code && last.pv === pv && last.lastD === d - 1) { last.lastD = d; last.end = dayStr_(m.startDay + d - 1); }
+        else { last = { name: m.staff[p].name, code: code, pv: pv, lastD: d, start: dayStr_(m.startDay + d - 1), end: dayStr_(m.startDay + d - 1) }; groups.push(last); }
+      }
+    }
+  }
+  var summary = [];
+  if (total) {
+    summary.push('Prefer-off days: ' + worked + ' of ' + total + ' were rostered anyway (' + Math.round(100 * worked / total) + '%).');
+    groups.forEach(function (g) { summary.push(' - ' + g.name + ', ' + CODE_NAME[g.code] + ', ' + g.start + (g.end !== g.start ? ' to ' + g.end : '') + ' (preferred off: ' + (g.pv / 100) + ')'); });
+  }
+  return { total: total, worked: worked, perPerson: perPerson, summary: summary };
+}
+
+// requests that fall on a day the person has leave (or prefers to be off): what the setting decided, and what happened
+function conflictReport_(m, s) {
+  var W = m.W, policy = m.cfg.leaveVsRequest, items = [], lines = [];
+  m.dayConflicts.forEach(function (c) {
+    var worked = s.work[c.p * W + c.d] === c.code, msg;
+    var rr = m.reqs.filter(function (r) { return r.p === c.p && r.d === c.d && r.code === c.code; })[0];
+    if (c.hard) {
+      msg = policy === 'request'
+        ? (worked ? 'asked to work but has leave - request wins, rostered despite the leave'
+                  : (rr && !rr.feasible ? 'asked to work but has leave - request wins, but it is still not possible: ' + rr.reason
+                                        : 'asked to work but has leave - request wins, but it could not be placed (other rules or requests)'))
+        : 'asked to work but has leave - leave wins, request not honoured';
+    } else {
+      msg = 'asked to work on a day they prefer off (' + (c.pv / 100) + ') - ' + (worked ? 'request honoured' : 'request not honoured (other rules or requests)');
+    }
+    items.push({ c: c, msg: msg });
+  });
+  // leave that falls only on a rest day the requested shift needs (the requested day itself is free)
+  m.reqs.forEach(function (r) {
+    if (r.p < 0 || r.d < 1 || r.d > m.N || m.leave[r.p * W + r.d] === 1) return;
+    var worked = s.work[r.p * W + r.d] === r.code, u = null, k;
+    if (worked) {
+      for (k = 0; k < m.units.length; k++) if (m.units[k].code === r.code && m.units[k].days.indexOf(r.d) >= 0 && s.assign[k] === r.p) { u = m.units[k]; break; }
+    } else {
+      var cover = m.units.filter(function (x) { return x.code === r.code && x.days.indexOf(r.d) >= 0; });
+      cover.sort(function (a, b) { return a.days.length - b.days.length; });
+      u = cover[0];
+    }
+    if (!u) return;
+    var lv = u.zero.filter(function (z) { return m.leave[r.p * W + z]; }).map(function (z) { return dayStr_(m.startDay + z - 1); });
+    if (!lv.length) return;
+    var base = 'asked to work, but has leave on a rest day the shift needs (' + lv.join(', ') + ') - ', msg;
+    if (policy !== 'request') msg = base + 'leave wins, request not honoured';
+    else if (worked) msg = base + 'request wins, rostered despite the leave';
+    else msg = base + (!r.feasible ? 'request wins, but it is still not possible: ' + r.reason : 'request wins, but it could not be placed (other rules or requests)');
+    items.push({ c: { name: r.name, p: r.p, d: r.d, code: r.code, date: r.date, type: r.typeName }, msg: msg });
+  });
+  items.sort(function (a, b) { return (a.c.name < b.c.name ? -1 : a.c.name > b.c.name ? 1 : 0) || (a.c.code - b.c.code) || (a.c.d - b.c.d); });
+  var groups = [];
+  items.forEach(function (it) {
+    var g = groups.length ? groups[groups.length - 1] : null;
+    if (g && g.name === it.c.name && g.code === it.c.code && g.msg === it.msg && it.c.d - g.lastD <= 1) { g.last = it.c.date; g.lastD = it.c.d; }
+    else groups.push({ name: it.c.name, type: it.c.type, code: it.c.code, msg: it.msg, first: it.c.date, last: it.c.date, lastD: it.c.d });
+  });
+  if (groups.length) {
+    lines.push('Request vs leave conflicts: ' + items.length + ' day(s) (setting leave_vs_request = ' + policy + ').');
+    groups.forEach(function (g) { lines.push(' - ' + g.name + ', ' + g.type + ', ' + g.first + (g.last !== g.first ? ' to ' + g.last : '') + ': ' + g.msg); });
+  }
+  return { total: items.length, lines: lines };
+}
+
+/**
+ * The whole pipeline, with no spreadsheet calls (so it can be run and tested in Node). inputs = { fixed, variable, other, requests } as 2-D arrays
+ * of sheet values. Order: buildConfig_ -> buildModel_ -> solve_ (greedy draft, repair, simulated annealing) -> docPass_ (DOC, after everything else)
+ * -> makeOutputs_ -> independent checks (validate_, requestReport_, preferenceReport_, conflictReport_, holidayCover_).
+ * Returns { model, state, out, problems, warnings, cost, holidays, requests, preferences, conflicts, doc }; generateRota() only reads and writes the sheets around it.
+ */
+function runRota_(inputs, opts) {
+  opts = opts || {};
+  var log = opts.log || function () {};
+  var cfg = buildConfig_(inputs, opts.tz);
+  var m = buildModel_(inputs, cfg, opts.tz);
+  var nAct = 0; m.units.forEach(function (u) { if (u.opt === 0) nAct++; });
+  log(m.S + ' staff, ' + m.N + ' days, ' + nAct + ' units to allocate. Searching for up to ' + cfg.timeLimit + 's...');
+  var s = solve_(m, log);
+  var docRes = docPass_(m, s);
+  var out = makeOutputs_(m, s, docRes);
+  var requests = requestReport_(m, s);
+  if (requests.total) {
+    out.summary[0].push('requests_made', 'requests_met');
+    for (var pi = 0; pi < m.S; pi++) out.summary[pi + 1].push(requests.made[pi], requests.got[pi]);
+  }
+  var preferences = preferenceReport_(m, s);
+  if (preferences.total) {
+    out.summary[0].push('prefer_off_days_worked');
+    for (var pj = 0; pj < m.S; pj++) out.summary[pj + 1].push(preferences.perPerson[pj]);
+  }
+  if (m.nHol) {
+    out.summary[0].push('public_holidays_worked');
+    for (var ph = 0; ph < m.S; ph++) out.summary[ph + 1].push(s.hc[ph]);
+  }
+  var conflicts = conflictReport_(m, s);
+  var problems = validate_(m, s).concat(validateDoc_(m, s, docRes));
+  var holidays = holidayCover_(inputs, opts.tz, out, m.nHol ? { names: m.staff.map(function (x) { return x.name; }), n: Array.prototype.slice.call(s.hc), w: m.cfg.weights[7] } : null);
+  return { model: m, state: s, out: out, problems: problems, warnings: m.warnings, cost: cost_(m, s, true), holidays: holidays, requests: requests, preferences: preferences, conflicts: conflicts, doc: docRes };
+}
+
+// Public holidays: other_variables column "public_holidays". Returns the rota rows that fall on them and
+// a plain-text log of who is working each one (nights / weekend days / twilights).
+function holidayCover_(inputs, tz, out, hc) {
+  var other = table_(inputs.other);
+  var isHol = {}, any = false;
+  (other.cols['public_holidays'] || []).forEach(function (v) {
+    if (isBlank_(v)) return;
+    var d = toDay_(v, tz);
+    if (d !== null) { isHol[dayStr_(d)] = true; any = true; }
+  });
+  var rows = [], lines = [], seen = {}, docCol = out.docCol;
+  for (var i = 1; i < out.rota.length; i++) {
+    var r = out.rota[i], ds = r[0];
+    if (!isHol[ds]) continue;
+    seen[ds] = true;
+    rows.push({ sheetRow: i + 1, date: ds });
+    var parts = [];
+    if (out.cols.nights !== undefined && r[out.cols.nights]) parts.push('night: ' + r[out.cols.nights]);
+    if (out.cols.weekends !== undefined && r[out.cols.weekends]) parts.push('weekend day: ' + r[out.cols.weekends]);
+    if (out.cols.twilights !== undefined && r[out.cols.twilights]) parts.push('twilight: ' + r[out.cols.twilights]);
+    if (docCol >= 0 && r[docCol]) parts.push('DOC: ' + r[docCol]);
+    lines.push('Public holiday ' + ds + ' (' + r[1] + '): ' + (parts.length ? parts.join(' | ') : 'nobody rostered'));
+  }
+  Object.keys(isHol).sort().forEach(function (ds) {
+    if (!seen[ds]) lines.push('Public holiday ' + ds + ' is outside the rota date range - ignored.');
+  });
+  if (!any) lines.push('No public holidays found in other_variables (public_holidays).');
+  if (hc) {
+    var multi = [], tot = 0;
+    hc.names.forEach(function (n, p) { tot += hc.n[p]; if (hc.n[p] > 1) multi.push(n + ' (' + hc.n[p] + ')'); });
+    lines.push('Public holiday shifts (a block counts once): ' + tot + '; ' + (multi.length ? 'more than one for ' + multi.join(', ') + ' (weight_public_holidays = ' + hc.w + ')' : 'nobody works more than one.'));
+  }
+  return { rows: rows, lines: lines };
+}
+
+function writeOutputs_(ss, res) {
+  var rotaSheet = ss.getSheetByName(ROTA_SHEET) || ss.insertSheet(ROTA_SHEET);
+  var rota = res.out.rota;
+  var W_ = rota[0].length;                                              // 6 to 8 columns: DOC and zero only when listed in shift_types_to_include
+  var onm = res.model.cfg.outName, clearTo = W_;
+  for (var sc = W_ + 1; sc <= 8; sc++) {                                // stale DOC / zero columns from an earlier run
+    var hv = String(rotaSheet.getRange(1, sc).getValue()).trim();
+    if ([onm.nights, onm.weekends, onm.twilights, onm.doc, onm.zero, 'nights', 'weekends', 'twilights', 'DOC', 'zero'].indexOf(hv) >= 0) clearTo = sc; else break;
+  }
+  rotaSheet.getRange(1, 1, rotaSheet.getMaxRows(), clearTo).clearContent();   // leaves helper columns to the right alone
+  rotaSheet.getRange(1, 1, rota.length, W_).setValues(rota);
+
+  // yellow rows for public holidays (only clears yellow this script put there; other formatting is untouched)
+  var bgRange = rotaSheet.getRange(1, 1, rotaSheet.getMaxRows(), W_);
+  var bgs = bgRange.getBackgrounds();
+  for (var br = 0; br < bgs.length; br++) for (var bc = 0; bc < W_; bc++) if (String(bgs[br][bc]).toLowerCase() === HOLIDAY_COLOUR) bgs[br][bc] = null;
+  res.holidays.rows.forEach(function (h) { for (var c = 0; c < W_; c++) bgs[h.sheetRow - 1][c] = HOLIDAY_COLOUR; });
+  bgRange.setBackgrounds(bgs);
+
+  var sumSheet = ss.getSheetByName(SUMMARY_SHEET) || ss.insertSheet(SUMMARY_SHEET);
+  sumSheet.clearContents();
+  var summary = res.out.summary;
+  sumSheet.getRange(1, 1, summary.length, summary[0].length).setValues(summary);
+  var row = summary.length + 2;
+  var notes = [['Hard-rule check']];
+  if (res.problems.length) res.problems.forEach(function (t) { notes.push([t]); }); else notes.push(['All hard-rule checks passed.']);
+  if (res.cost.fy2Shares && res.cost.fy2Shares.length) {
+    var fsh = Math.round(100 * res.model.fy2Last / res.model.N);
+    notes.push(['']); notes.push(['FY2 hours before the changeover as a share of their total (the rota is ' + fsh + '% before it; penalty weight_fy2_split = ' + res.model.cfg.weights[8] + '): ' +
+      res.cost.fy2Shares.map(function (x) { return x.name + ' ' + Math.round(100 * x.pre) + '%'; }).join(', ')]);
+  }
+  notes.push(['']); notes.push(['Split blocks: ' + res.cost.splitBlocks + ' (' + res.cost.unrequiredSplits + ' not required by anyone\'s own limits; penalty weight_splits = ' + res.model.cfg.weights[4] + ')']);
+  if (res.requests.total) {
+    notes.push(['']); notes.push([res.requests.summary[0].replace(/\.$/, '') + ' (weight_requests = ' + res.model.cfg.weights[5] + ')']);
+    res.requests.summary.slice(1).forEach(function (t) { notes.push([t]); });
+    notes.push(['']); notes.push(['Request by request']);
+    res.requests.lines.forEach(function (t) { notes.push([t]); });
+  }
+  if (res.conflicts.total) { notes.push(['']); res.conflicts.lines.forEach(function (t) { notes.push([t]); }); }
+  if (res.preferences.total) { notes.push(['']); res.preferences.summary.forEach(function (t) { notes.push([t]); }); }
+  if (res.doc) { notes.push(['']); res.doc.lines.forEach(function (t) { notes.push([t]); }); }
+  notes.push(['']); notes.push(['Public holiday cover']);
+  res.holidays.lines.forEach(function (t) { notes.push([t]); });
+  if (res.warnings.length) { notes.push(['']); notes.push(['Input warnings']); res.warnings.forEach(function (t) { notes.push([t]); }); }
+  sumSheet.getRange(row, 1, notes.length, 1).setValues(notes);
+}
+
+if (typeof module !== 'undefined') {
+  module.exports = {                                   // for the Node tests in docs/tests (Apps Script ignores this block)
+    runRota_: runRota_, buildConfig_: buildConfig_, buildModel_: buildModel_, cost_: cost_, validate_: validate_, makeOutputs_: makeOutputs_, docPass_: docPass_,
+    place_: place_, conflict_: conflict_, newState_: newState_, effZero_: effZero_, makeRng_: makeRng_, makeGradeGrid_: makeGradeGrid_, outName_: outName_, solve_: solve_
+  };
+}

@@ -1,0 +1,277 @@
+/**
+ * dynamic_count set-up - a separate, manually-run script (no trigger needed).
+ *
+ * Builds (or rebuilds) the "dynamic_count" sheet from the live sheets (no helper sheet needed):
+ *   - one row per person in fixed_availability (so the table grows or shrinks with the staff list)
+ *   - counts of twilights / weekend days / nights from rota_output, total OOH hours, and each person's % load per WTE
+ *   - weekend_any = number of weekends in which the person works any weekend shift (nights Fri-Sun or weekend days),
+ *     counted straight from rota_output with one formula (the old weekend_check sheet is no longer used and can be deleted)
+ *   - leave_adjustment: an adjusted OOH total and % load that gives people who are not on the nights rota and/or the weekends
+ *     rota the mean number of those shifts per WTE (the same credit the rota generator's take_the_mean gives), so someone
+ *     who skips nights is not shown as lightly loaded. Everyone else's adjusted figure equals their actual total.
+ *     FY2s are only in the rota from its start to the offset_start (changeover) date, so their WTE is scaled by that share of the
+ *     rota in the adjusted columns ("WTE in rota"), and one numbered row per FY2 (new_FY2 1, new_FY2 2 ... from the fy2_new_label rule) carries the rest.
+ *   - if rota_output has a DOC column: DOC shifts, DOC WTE and DOC per DOC WTE (DOC is not part of OOH hours)
+ *   - a "sense check" row: nights should equal twilights + weekend days
+ * Shift hours come from other_variables (shift_type / shift_hours_per_day), so nothing is typed into formulas.
+ *
+ * Run dcSetup() from the editor after the rota has been generated (and again if the staff list or rota length changes).
+ * It overwrites columns A:T of "dynamic_count"; nothing else is touched.
+ * Every name here starts with "dc", and there is no onOpen. To add a menu item, put this inside your existing onOpen():
+ *     .addItem('Set up dynamic_count', 'dcSetup')
+ */
+
+var DC_SHEET = 'dynamic_count';
+var DC_ROTA = 'rota_output';
+var DC_FIXED = 'fixed_availability';
+var DC_OTHER = 'other_variables';
+var DC_HIGH = 104, DC_LOW = 96;          // the % load we are aiming for is 100; inside this band the cell is green, outside it red
+var DC_GREEN = '#b7e1cd', DC_RED = '#f4c7c3';
+
+// ------------------------------------------------------------------ entry point
+
+function dcSetup() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var get = function (name) {
+    var sh = ss.getSheetByName(name);
+    if (!sh) throw new Error('Sheet "' + name + '" not found');
+    return sh.getDataRange().getValues();
+  };
+  var plan = dcPlan_(get(DC_FIXED), get(DC_OTHER), get(DC_ROTA), ss.getSheetByName(DC_ROTA).getMaxRows());
+
+  var sh = ss.getSheetByName(DC_SHEET) || ss.insertSheet(DC_SHEET);
+  var nCols = plan.nCols, maxR = Math.max(sh.getMaxRows(), plan.dynamic.length);
+  var area = sh.getRange(1, 1, maxR, nCols);
+  area.clear();                                   // contents and formats in the managed columns only
+  // drop old shading rules on these columns, keep any rules elsewhere
+  var keep = sh.getConditionalFormatRules().filter(function (r) {
+    return r.getRanges().every(function (g) { return g.getColumn() > nCols; });
+  });
+  sh.getRange(1, 1, plan.dynamic.length, nCols).setValues(plan.dynamic);
+
+  var hdr = sh.getRange(1, 1, 1, nCols);
+  hdr.setFontWeight('bold').setWrap(true).setVerticalAlignment('top');
+  sh.setFrozenRows(1);
+  var n = plan.nStaff, first = 2, last = n + 1;
+  sh.getRange(first, 2, n, 1).setNumberFormat('0.00');
+  sh.getRange(first, 7, n, 1).setNumberFormat('0.00');
+  [8, 10].forEach(function (c) { sh.getRange(first, c, n + 2, 1).setNumberFormat('0.00'); });
+  [9, 11].forEach(function (c) { sh.getRange(first, c, n, 1).setNumberFormat('0.0'); });
+  sh.getRange(first, 14, n + 1, 1).setNumberFormat('0.00');
+  sh.getRange(last + 1, 1, 1, nCols).setFontWeight('bold');
+  sh.getRange(last + 2, 1, 2, nCols).setFontStyle('italic');
+  sh.getRange(first, 10, n, 2).setFontColor('#1155cc');      // adjusted columns in blue
+  sh.setColumnWidth(1, 130);
+  dcLoadRules_(sh, first, last).forEach(function (r) { keep.push(r); });
+  sh.setConditionalFormatRules(keep);
+  sh.autoResizeColumns(2, nCols - 1);
+
+  var msg = 'dynamic_count rebuilt for ' + n + ' staff' + (plan.hasDoc ? ', including DOC columns' : '') + '.';
+  Logger.log(msg); plan.notes.forEach(function (t) { Logger.log(t); });
+  ss.toast(msg, 'dynamic_count', 8);
+}
+
+// The one cell to look at on each row is coloured: column I (% OOH load /WTE) for straightforward people, column K (adjusted % load /WTE)
+// for FY2s (outgoing and new_FY2 rows) and anyone who is not on the nights or weekends rota. Green = within DC_LOW..DC_HIGH, red = outside it.
+// "adjusted" test: not on nights rota, not on weekends rota, or WTE in rota (N) differs from WTE (B).
+function dcLoadFormulas_(first) {
+  var r = first, adj = 'OR($L' + r + '<>TRUE,$M' + r + '<>TRUE,ROUND($N' + r + '-$B' + r + ',6)<>0)';
+  var out = {};
+  [['I', false], ['K', true]].forEach(function (p) {
+    var cell = p[0] + r, pick = p[1] ? adj : 'NOT(' + adj + ')';
+    out[p[0]] = {
+      green: '=AND(' + pick + ',ISNUMBER(' + cell + '),' + cell + '>=' + DC_LOW + ',' + cell + '<=' + DC_HIGH + ')',
+      red: '=AND(' + pick + ',ISNUMBER(' + cell + '),OR(' + cell + '<' + DC_LOW + ',' + cell + '>' + DC_HIGH + '))'
+    };
+  });
+  return out;
+}
+function dcLoadRules_(sh, first, last) {
+  var f = dcLoadFormulas_(first), rules = [];
+  [['I', 9], ['K', 11]].forEach(function (p) {
+    var rg = sh.getRange(first, p[1], last - first + 1, 1);
+    rules.push(SpreadsheetApp.newConditionalFormatRule().whenFormulaSatisfied(f[p[0]].green).setBackground(DC_GREEN).setRanges([rg]).build());
+    rules.push(SpreadsheetApp.newConditionalFormatRule().whenFormulaSatisfied(f[p[0]].red).setBackground(DC_RED).setRanges([rg]).build());
+  });
+  return rules;
+}
+
+// ------------------------------------------------------------------ plan (no spreadsheet calls, so it can be tested)
+
+function dcCol_(n) {                       // 1 -> A
+  var s = '';
+  while (n > 0) { var r = (n - 1) % 26; s = String.fromCharCode(65 + r) + s; n = Math.floor((n - 1) / 26); }
+  return s;
+}
+
+function dcPlan_(fixed, other, rota, rotaMaxRows) {
+  var notes = [];
+  var colOf = function (rows, name, what, optional) {
+    var h = rows[0].map(function (x) { return String(x).replace(/\s*\((LIVE|reference only)\)\s*$/i, '').trim(); }), i = h.indexOf(name);
+    if (i < 0 && !optional) throw new Error(what + ': column "' + name + '" not found');
+    return i < 0 ? -1 : i + 1;
+  };
+
+  // rota_output columns
+  var rn = colOf(rota, 'nights', DC_ROTA, true), rw = colOf(rota, 'weekends', DC_ROTA, true), rt = colOf(rota, 'twilights', DC_ROTA, true);   // a shift that is off has no column
+  ['nights', 'weekends', 'twilights'].forEach(function (k, ix) { if ([rn, rw, rt][ix] < 0) notes.push('rota_output has no ' + k + ' column (not on the rota) - its counts are 0.'); });
+  var rdoc = colOf(rota, 'DOC', DC_ROTA, true), rdt = colOf(rota, 'DOTW', DC_ROTA);
+  var R = function (c) { return DC_ROTA + '!' + dcCol_(c) + ':' + dcCol_(c); };
+
+  // fixed_availability: staff rows and columns
+  var fs = colOf(fixed, 'staff_name', DC_FIXED), fw = colOf(fixed, 'WTE', DC_FIXED);
+  var fn = colOf(fixed, 'nights', DC_FIXED), fk = colOf(fixed, 'weekends', DC_FIXED);
+  var docDays = ['Monday_doc', 'Tuesday_doc', 'Wednesday_doc', 'Thursday_doc', 'Friday_doc'].map(function (n) { return colOf(fixed, n, DC_FIXED, true); });
+  var hasDoc = rdoc > 0 && docDays.every(function (c) { return c > 0; });
+  if (rdoc > 0 && !hasDoc) notes.push('rota_output has a DOC column but fixed_availability lacks Monday_doc..Friday_doc - DOC columns skipped.');
+  var staffRows = [];
+  for (var i = 1; i < fixed.length; i++) if (String(fixed[i][fs - 1]).trim() !== '') staffRows.push(i + 1);   // sheet row numbers
+  var n = staffRows.length;
+  if (!n) throw new Error('fixed_availability has no staff');
+
+  // shift hours from other_variables
+  var ol = colOf(other, 'shift_type', DC_OTHER), ov = colOf(other, 'shift_hours_per_day', DC_OTHER);
+  var OL = DC_OTHER + '!$' + dcCol_(ol) + ':$' + dcCol_(ol), OV = DC_OTHER + '!$' + dcCol_(ov) + ':$' + dcCol_(ov);
+  var labs = {};
+  for (i = 1; i < other.length; i++) if (String(other[i][ol - 1]).trim() !== '') labs[String(other[i][ol - 1]).trim()] = true;
+  ['twilights', 'weekends', 'nights'].forEach(function (k) { if (!labs[k]) throw new Error('other_variables: shift_type (shift_hours_per_day) has no "' + k + '" entry'); });
+
+  // layout
+  var C = { name: 1, wte: 2, tw: 3, wd: 4, ni: 5, wany: 6, wanyW: 7, ooh: 8, load: 9, adj: 10, adjLoad: 11, onN: 12, onW: 13, wteE: 14 };
+  var docC = hasDoc ? { cnt: 15, wte: 16, per: 17 } : null;
+  var hrsC = hasDoc ? 19 : 16;            // hours block: label column, value in the next one
+  var nCols = hrsC + 1;
+  // FY2 handling: share of the rota an FY2 is present (start to offset_start), and the row for the new FY2s after the changeover
+  var fg = colOf(fixed, 'grade', DC_FIXED, true);
+  var dl = colOf(other, 'date_range_labs', DC_OTHER, true), dv = colOf(other, 'date_range', DC_OTHER, true), dRow = {};
+  if (dl > 0 && dv > 0) for (i = 1; i < other.length; i++) { var dlab = String(other[i][dl - 1]).trim(); if (dlab) dRow[dlab] = i + 1; }
+  var dref = function (k) { return DC_OTHER + '!$' + dcCol_(dv) + '$' + dRow[k]; };
+  var haveDates = fg > 0 && dRow.start_date && dRow.end_date && dRow.offset_start;
+  var fy2Rows = fg > 0 ? staffRows.filter(function (sr) { return String(fixed[sr - 1][fg - 1]).trim() === 'FY2'; }) : [];
+  if (fy2Rows.length && !haveDates) notes.push('FY2 days in the rota not applied: other_variables date_range needs start_date, end_date and offset_start rows.');
+  var dayVal = function (v) { if (v instanceof Date) return v.getTime(); var t = Date.parse(String(v).trim() + 'T00:00:00Z'); return isNaN(t) ? Date.parse(String(v)) : t; };
+  var changeover = false;
+  if (haveDates && fy2Rows.length) {
+    var d0 = dayVal(other[dRow.start_date - 1][dv - 1]), d1 = dayVal(other[dRow.end_date - 1][dv - 1]), dOff = dayVal(other[dRow.offset_start - 1][dv - 1]);
+    changeover = !isNaN(d0) && !isNaN(d1) && !isNaN(dOff) && dOff > d0 && dOff <= d1;
+  }
+  var newLabel = 'new_FY2', rnc = colOf(other, 'rule_name', DC_OTHER, true), rvc = colOf(other, 'rule_value', DC_OTHER, true);
+  if (rnc > 0 && rvc > 0) for (i = 1; i < other.length; i++) if (String(other[i][rnc - 1]).trim() === 'fy2_new_label') newLabel = String(other[i][rvc - 1]).trim();
+  var labelRow = changeover && newLabel !== '';
+  var nRows = n + (labelRow ? fy2Rows.length : 0);
+  var last = nRows + 1, tot = nRows + 2, chk = nRows + 3, note = nRows + 4;
+  var L = function (k) { return dcCol_(C[k]); };
+  var rng = function (k) { return '$' + L(k) + '$2:$' + L(k) + '$' + last; };
+  var hFy = '$' + dcCol_(hrsC + 1) + '$5', hTw = '$' + dcCol_(hrsC + 1) + '$2', hWk = '$' + dcCol_(hrsC + 1) + '$3', hNi = '$' + dcCol_(hrsC + 1) + '$4';
+
+  // weekend_any: a weekend is Fri-Sun. For every Friday row, is the name in nights (rn) or weekends (rw) on that row or either of the next two?
+  // (SUMPRODUCT over shifted ranges, so no helper sheet and no dynamic arrays; a rota that starts on a Sat or Sun gets its first part-weekend added)
+  // the shifted ranges must all stay inside the sheet grid (Sheets cuts a range that runs off the end, and the sizes then differ),
+  // so they stop 2 rows short of the last row of rota_output
+  var MAXR = Math.max(rotaMaxRows || 1000, rota.length + 3) - 2;
+  var rg = function (c, off) { return DC_ROTA + '!' + dcCol_(c) + (2 + off) + ':' + dcCol_(c) + (MAXR + off); };
+  var wkFormula = function (A) {
+    var terms = [];
+    var wcols = [rn, rw].filter(function (c) { return c > 0; });
+    if (!wcols.length) return '0';
+    wcols.forEach(function (c) { [0, 1, 2].forEach(function (o) { terms.push('(' + rg(c, o) + '=' + A + ')'); }); });
+    var first = function (c, o) { return DC_ROTA + '!' + dcCol_(c) + (2 + o); };
+    var orOf = function (o) { return wcols.map(function (c) { return first(c, o) + '=' + A; }); };
+    var startPart = 'IF(' + first(rdt, 0) + '="Saturday",--OR(' + orOf(0).concat(orOf(1)).join(',') + '),' +
+                    'IF(' + first(rdt, 0) + '="Sunday",--OR(' + orOf(0).join(',') + '),0))';
+    return 'SUMPRODUCT(--(' + rg(rdt, 0) + '="Friday"),--((' + terms.join('+') + ')>0))+' + startPart;
+  };
+
+  var rows = [];
+  var head = ['staff name', 'WTE', 'twilights', 'weekend days', 'nights', 'weekend_any', 'weekend_any/WTE', 'total OOH', '% OOH load /WTE',
+              'adjusted OOH (skipped shifts credited)', 'adjusted % load /WTE (skipped shifts credited, FY2 days in rota)', 'on nights rota', 'on weekends rota', 'WTE in rota (FY2: share of rota before offset_start)'];
+  if (hasDoc) head.push('DOC shifts', 'DOC WTE', 'DOC per DOC WTE');
+  while (head.length < hrsC - 1) head.push('');
+  head.push('shift hours (other_variables)', '');
+  rows.push(head);
+
+  staffRows.forEach(function (sr, j) {
+    var r = j + 2, A = '$A' + r, B = '$B' + r;
+    var f = [];
+    f[C.name - 1] = '=' + DC_FIXED + '!' + dcCol_(fs) + sr;
+    f[C.wte - 1] = '=' + DC_FIXED + '!' + dcCol_(fw) + sr;
+    f[C.tw - 1] = rt > 0 ? '=COUNTIF(' + R(rt) + ', ' + A + ')' : '=0';
+    f[C.wd - 1] = rw > 0 ? '=COUNTIF(' + R(rw) + ', ' + A + ')' : '=0';
+    f[C.ni - 1] = rn > 0 ? '=COUNTIF(' + R(rn) + ', ' + A + ')' : '=0';
+    f[C.wany - 1] = '=' + wkFormula(A);
+    f[C.wanyW - 1] = '=IF(' + B + '=0,"",F' + r + '/' + B + ')';
+    f[C.ooh - 1] = '=C' + r + '*' + hTw + ' + D' + r + '*' + hWk + ' + E' + r + '*' + hNi;
+    f[C.load - 1] = '=IF(' + B + '=0,"",(H' + r + '/$H$' + tot + ')*$B$' + tot + '*100/' + B + ')';
+    f[C.onN - 1] = '=' + DC_FIXED + '!' + dcCol_(fn) + sr;
+    f[C.onW - 1] = '=' + DC_FIXED + '!' + dcCol_(fk) + sr;
+    var NE = '$N' + r;
+    f[C.wteE - 1] = '=' + B + (fy2Rows.length && haveDates ? '*IF(' + DC_FIXED + '!' + dcCol_(fg) + sr + '="FY2",' + hFy + ',1)' : '');
+    var nCredit = '(' + NE + '*IFERROR(SUMIFS(' + rng('ni') + ',' + rng('onN') + ',TRUE)/SUMIFS(' + rng('wteE') + ',' + rng('onN') + ',TRUE),0))';
+    var wCredit = '(' + NE + '*IFERROR(SUMIFS(' + rng('wd') + ',' + rng('onW') + ',TRUE)/SUMIFS(' + rng('wteE') + ',' + rng('onW') + ',TRUE),0))';
+    f[C.adj - 1] = '=C' + r + '*' + hTw + ' + IF($L' + r + ',E' + r + ',' + nCredit + ')*' + hNi + ' + IF($M' + r + ',D' + r + ',' + wCredit + ')*' + hWk;
+    f[C.adjLoad - 1] = '=IF(' + NE + '=0,"",(J' + r + '/$J$' + tot + ')*$N$' + tot + '*100/' + NE + ')';
+    if (hasDoc) {
+      f[docC.cnt - 1] = '=COUNTIF(' + R(rdoc) + ', ' + A + ')';
+      f[docC.wte - 1] = '=MIN((' + docDays.map(function (c) { return 'N(' + DC_FIXED + '!' + dcCol_(c) + sr + ')'; }).join('+') + ')/5,' + B + ')';
+      f[docC.per - 1] = '=IF(' + dcCol_(docC.wte) + r + '=0,"",' + dcCol_(docC.cnt) + r + '/' + dcCol_(docC.wte) + r + ')';
+    }
+    for (var q = 0; q < nCols; q++) if (f[q] === undefined) f[q] = '';
+    rows.push(f);
+  });
+  if (labelRow) fy2Rows.forEach(function (fsr, fk2) {   // one row per FY2 for the people who start at the changeover: "<label> 1", "<label> 2", ... in fixed_availability order
+    var lr = n + 2 + fk2, LA = '$A' + lr, lf = [];
+    lf[C.name - 1] = newLabel + ' ' + (fk2 + 1);
+    lf[C.wte - 1] = '=' + DC_FIXED + '!' + dcCol_(fw) + fsr + '*(1-' + hFy + ')';
+    lf[C.tw - 1] = rt > 0 ? '=COUNTIF(' + R(rt) + ', ' + LA + ')' : '=0';
+    lf[C.wd - 1] = rw > 0 ? '=COUNTIF(' + R(rw) + ', ' + LA + ')' : '=0';
+    lf[C.ni - 1] = rn > 0 ? '=COUNTIF(' + R(rn) + ', ' + LA + ')' : '=0';
+    lf[C.wany - 1] = '=' + wkFormula(LA);
+    lf[C.ooh - 1] = '=C' + lr + '*' + hTw + ' + D' + lr + '*' + hWk + ' + E' + lr + '*' + hNi;
+    lf[C.load - 1] = '=IF(B' + lr + '=0,"",(H' + lr + '/$H$' + tot + ')*$B$' + tot + '*100/B' + lr + ')';
+    lf[C.adj - 1] = '=H' + lr;
+    lf[C.wteE - 1] = '=B' + lr;
+    if (hasDoc) lf[docC.cnt - 1] = '=COUNTIF(' + R(rdoc) + ', ' + LA + ')';
+    lf[C.adjLoad - 1] = '=IF(N' + lr + '=0,"",(J' + lr + '/$J$' + tot + ')*$N$' + tot + '*100/N' + lr + ')';
+    lf[C.wanyW - 1] = '=IF(B' + lr + '=0,"",F' + lr + '/B' + lr + ')';
+    if (hasDoc) {
+      lf[docC.wte - 1] = '=MIN((' + docDays.map(function (c) { return 'N(' + DC_FIXED + '!' + dcCol_(c) + fsr + ')'; }).join('+') + ')/5,B' + lr + ')';
+      lf[docC.per - 1] = '=IF(' + dcCol_(docC.wte) + lr + '=0,"",' + dcCol_(docC.cnt) + lr + '/' + dcCol_(docC.wte) + lr + ')';
+    }
+    for (var q2 = 0; q2 < nCols; q2++) if (lf[q2] === undefined) lf[q2] = '';
+    rows.push(lf);
+  });
+
+  // totals and sense check
+  var tr = []; for (var t = 0; t < nCols; t++) tr.push('');
+  tr[0] = 'totals';
+  ['B', 'C', 'D', 'E', 'F', 'H', 'J', 'N'].forEach(function (c) { tr[c.charCodeAt(0) - 65] = '=SUM(' + c + '2:' + c + last + ')'; });
+  if (hasDoc) { tr[docC.cnt - 1] = '=SUM(' + dcCol_(docC.cnt) + '2:' + dcCol_(docC.cnt) + last + ')'; tr[docC.wte - 1] = '=SUM(' + dcCol_(docC.wte) + '2:' + dcCol_(docC.wte) + last + ')'; }
+  tr[1] = '=SUM(B2:B' + (n + 1) + ')';             // WTE total: real staff only, the new_FY2 rows would double count the FY2s' WTE
+  rows.push(tr);
+  var cr = []; for (t = 0; t < nCols; t++) cr.push('');
+  cr[0] = '(sense checking rota)';
+  cr[C.wd - 1] = '=C' + tot + '+D' + tot;
+  var allThree = rn > 0 && rw > 0 && rt > 0;
+  cr[C.ni - 1] = !allThree ? 'n/a: nights, weekends and twilights are not all on the rota' : '=IF(COUNTIF(' + R(rn) + ',"sister rota")>0,"nested rota: sister-rota nights are not counted",IF(E' + tot + '=D' + chk + ',"OK: nights = twilights + weekend days","CHECK: nights differ from twilights + weekend days by "&(E' + tot + '-D' + chk + ')))';
+  cr[C.ooh - 1] = '=C' + tot + '*' + hTw + ' + D' + tot + '*' + hWk + ' + D' + chk + '*' + hNi;
+  rows.push(cr);
+  var nr = []; for (t = 0; t < nCols; t++) nr.push('');
+  nr[0] = 'ie. same number of nights as days; H is the OOH total expected if so. Blue columns credit skipped nights / weekend days at the mean per WTE of those on that rota. Colours: the cell to look at on each row is green when the load is between ' + DC_LOW + ' and ' + DC_HIGH + ' and red outside that - column I for most people, column K for FY2s and anyone who skips nights or weekends.';
+  rows.push(nr);
+
+  // hours block (label + value), rows 2-4
+  [['twilights', 2], ['weekends', 3], ['nights', 4]].forEach(function (p) {
+    rows[p[1] - 1][hrsC - 1] = p[0];
+    rows[p[1] - 1][hrsC] = '=INDEX(' + OV + ',MATCH("' + p[0] + '",' + OL + ',0))';
+  });
+
+  // FY2 share of the rota before offset_start (1 when there is no changeover inside the rota)
+  rows[4][hrsC - 1] = 'FY2 share of rota before offset_start';
+  rows[4][hrsC] = fy2Rows.length && haveDates
+    ? '=IF(OR(' + dref('offset_start') + '="",(' + dref('offset_start') + '+0)<=(' + dref('start_date') + '+0)),1,MIN(1,((' + dref('offset_start') + '+0)-(' + dref('start_date') + '+0))/((' + dref('end_date') + '+0)-(' + dref('start_date') + '+0)+1)))'
+    : 1;
+  if (labelRow) notes.push('Rows "' + newLabel + ' 1" to "' + newLabel + ' ' + fy2Rows.length + '" added: the FY2 rows as they appear in rota_output after the changeover, each with its FY2 WTE for the rest of the rota. Replace the labels in rota_output and here with real names when known.');
+  return { dynamic: rows, nStaff: nRows, nCols: nCols, hasDoc: hasDoc, notes: notes, layout: { C: C, docC: docC, hrsC: hrsC } };
+}
+
+if (typeof module !== 'undefined') module.exports = { dcPlan_: dcPlan_, dcCol_: dcCol_, dcLoadFormulas_: dcLoadFormulas_ };

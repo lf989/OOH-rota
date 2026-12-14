@@ -1,0 +1,127 @@
+/**
+ * reset_format.gs - puts the formatting of the rota_output sheet back to the standard look.
+ *
+ * Run rfResetFormat() from the Rota menu. It never changes values or formulas. It
+ *   1. clears the formatting of rows 2 down on columns A:H (the colours the other scripts leave behind: green / orange split marks,
+ *      red / amber leave marks, holiday rows, and anything typed over by hand),
+ *   2. colours each column by its heading, the way your rota workbooks have it:
+ *        date, DOTW, day_num  white        nights  light blue (#c9daf8)      weekends  light green (#d9ead3)
+ *        twilights  light yellow (#fff2cc) DOC     light mauve (#e4d2db)
+ *        zero    no fill, header grey (#eaeaea) and centred
+ *   3. highlights the public holidays in yellow (#ffff00) on the date, DOTW and day_num cells of each holiday row. The holidays are read from
+ *      the public_holidays column of other_variables, so the highlight always matches that list (a date removed from the list loses its yellow),
+ *   4. sets the date column to d-mmm-yyyy and day_num to whole numbers, and makes the heading row bold with the same fills.
+ * Column widths, hidden columns, frozen rows, conditional-format rules and everything to the right of column H are left alone.
+ *
+ * Change the colours or which columns the holiday highlight covers in the constants below. A heading that is not in RF_COLOURS (e.g. DOC) gets no
+ * fill. Every name here starts with "rf" so nothing clashes with the other scripts.
+ */
+
+var RF_SHEET = 'rota_output';
+var RF_OTHER_SHEET = 'other_variables';
+var RF_LAST_COL = 8;                                 // A:H, the most columns the rota script writes
+var RF_DATE_FORMAT = 'd-mmm-yyyy';
+var RF_DAYNUM_FORMAT = '0';
+var RF_HOLIDAY_COLOUR = '#ffff00';
+var RF_HOLIDAY_COLUMNS = ['date', 'dotw', 'day_num'];   // headings (lower case) that turn yellow on a public-holiday row
+var RF_COLOURS = {                                   // body colour of each column, by heading (lower case); anything else gets no fill
+  date: '#ffffff', dotw: '#ffffff', day_num: '#ffffff',
+  nights: '#c9daf8', weekends: '#d9ead3', twilights: '#fff2cc', doc: '#e4d2db'
+};
+var RF_HEADER_COLOURS = { zero: '#eaeaea' };         // heading cells use RF_COLOURS plus these
+var RF_CENTRE_HEADERS = ['zero'];
+
+function rfResetFormat() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sh = ss.getSheetByName(RF_SHEET);
+  if (!sh) throw new Error('reset format: there is no sheet called ' + RF_SHEET);
+  var tz = ss.getSpreadsheetTimeZone(), maxRows = sh.getMaxRows(), nCols = Math.min(RF_LAST_COL, sh.getMaxColumns());
+  var header = sh.getRange(1, 1, 1, nCols).getValues()[0];
+
+  // public holidays from other_variables
+  var holidays = [], os = ss.getSheetByName(RF_OTHER_SHEET);
+  if (os) holidays = rfHolidayKeys_(os.getDataRange().getValues(), tz);
+  else Logger.log('reset format: no ' + RF_OTHER_SHEET + ' sheet - no public holidays highlighted');
+
+  var dateIdx = rfCols_(header).date;
+  var dates = dateIdx >= 0 ? sh.getRange(2, dateIdx + 1, maxRows - 1, 1).getValues().map(function (r) { return rfDayKey_(r[0], tz); }) : [];
+  var plan = rfPlan_(header, dates, holidays, maxRows);
+
+  sh.getRange(2, 1, maxRows - 1, plan.cols).clearFormat();
+  sh.getRange(2, 1, maxRows - 1, plan.cols).setBackgrounds(plan.backgrounds);
+  var head = sh.getRange(1, 1, 1, plan.cols);
+  head.setBackgrounds([plan.headerBackgrounds]);
+  head.setFontWeight('bold');
+  plan.centreHeaders.forEach(function (c) { sh.getRange(1, c).setHorizontalAlignment('center'); });
+  if (plan.dateCol > 0) sh.getRange(2, plan.dateCol, maxRows - 1, 1).setNumberFormat(RF_DATE_FORMAT);
+  if (plan.dayCol > 0) sh.getRange(2, plan.dayCol, maxRows - 1, 1).setNumberFormat(RF_DAYNUM_FORMAT);
+
+  var msg = 'rota_output formatting reset. ' + plan.holidayRows.length + ' public holiday row(s) highlighted' +
+            (holidays.length ? ' (of ' + holidays.length + ' dates in other_variables)' : ' (no public_holidays found in other_variables)') + '.' +
+            (plan.dateCol > 0 ? '' : ' No "date" heading found, so no holidays or date format applied.');
+  Logger.log(msg);
+  try { ss.toast(msg, 'Reset format', 6); } catch (e) { /* no UI in some trigger contexts */ }
+}
+
+// ------------------------------------------------------------------ pure planning (no spreadsheet calls)
+function rfTag_(h) { return String(h === null || h === undefined ? '' : h).replace(/\s*\((LIVE|reference only)\)\s*$/i, '').trim().toLowerCase(); }
+
+function rfCols_(header) {
+  var h = header.map(rfTag_), i = function (n) { return h.indexOf(n); };
+  return { date: i('date'), dayNum: i('day_num'), names: h };
+}
+
+// 'yyyy-mm-dd' for a Date, a date string (yyyy-mm-dd, d-mmm-yyyy, d/m/yyyy) or '' if it is not a date
+function rfDayKey_(v, tz) {
+  var pad = function (n) { return (n < 10 ? '0' : '') + n; };
+  if (v instanceof Date) {
+    if (isNaN(v.getTime())) return '';
+    if (typeof Utilities !== 'undefined' && tz) return Utilities.formatDate(v, tz, 'yyyy-MM-dd');
+    return v.getUTCFullYear() + '-' + pad(v.getUTCMonth() + 1) + '-' + pad(v.getUTCDate());
+  }
+  if (typeof v !== 'string') return '';
+  var t = v.trim(), m, mon = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+  if ((m = /^(\d{4})-(\d{1,2})-(\d{1,2})/.exec(t))) return m[1] + '-' + pad(Number(m[2])) + '-' + pad(Number(m[3]));
+  if ((m = /^(\d{1,2})[- ]([A-Za-z]{3})[a-z]*[- ](\d{4})$/.exec(t))) { var k = mon.indexOf(m[2].toLowerCase()); if (k >= 0) return m[3] + '-' + pad(k + 1) + '-' + pad(Number(m[1])); }
+  if ((m = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(t))) return m[3] + '-' + pad(Number(m[2])) + '-' + pad(Number(m[1]));   // day first
+  return '';
+}
+
+// the public_holidays column of other_variables as 'yyyy-mm-dd' keys
+function rfHolidayKeys_(other, tz) {
+  var h = other[0].map(rfTag_), c = h.indexOf('public_holidays'), out = [];
+  if (c < 0) return out;
+  for (var i = 1; i < other.length; i++) {
+    var k = rfDayKey_(other[i][c], tz);
+    if (k && out.indexOf(k) < 0) out.push(k);
+  }
+  return out;
+}
+
+// dates: one 'yyyy-mm-dd' key (or '') per row from row 2; holidays: keys. Returns the fills for rows 2..maxRows and the heading row.
+function rfPlan_(header, dates, holidays, maxRows) {
+  var names = header.map(rfTag_), cols = Math.min(RF_LAST_COL, header.length);
+  var isHol = {}; holidays.forEach(function (k) { isHol[k] = true; });
+  var backgrounds = [], holidayRows = [];
+  for (var r = 0; r < maxRows - 1; r++) {
+    var hol = dates[r] && isHol[dates[r]];
+    if (hol) holidayRows.push(r + 2);
+    var row = [];
+    for (var c = 0; c < cols; c++) {
+      var n = names[c];
+      row.push(hol && RF_HOLIDAY_COLUMNS.indexOf(n) >= 0 ? RF_HOLIDAY_COLOUR : (RF_COLOURS[n] || null));
+    }
+    backgrounds.push(row);
+  }
+  var headerBackgrounds = [], centre = [];
+  for (var c2 = 0; c2 < cols; c2++) {
+    var n2 = names[c2];
+    headerBackgrounds.push(RF_HEADER_COLOURS[n2] || RF_COLOURS[n2] || null);
+    if (RF_CENTRE_HEADERS.indexOf(n2) >= 0) centre.push(c2 + 1);
+  }
+  var di = names.indexOf('date'), ni = names.indexOf('day_num');
+  return { cols: cols, backgrounds: backgrounds, headerBackgrounds: headerBackgrounds, centreHeaders: centre, holidayRows: holidayRows,
+           dateCol: di < 0 ? 0 : di + 1, dayCol: ni < 0 ? 0 : ni + 1 };
+}
+
+if (typeof module !== 'undefined') module.exports = { rfPlan_: rfPlan_, rfDayKey_: rfDayKey_, rfHolidayKeys_: rfHolidayKeys_ };

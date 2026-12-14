@@ -1,0 +1,166 @@
+/**
+ * Split highlighter - a separate, manually-run script (no trigger needed).
+ *
+ * Reads the rota in "rota_output" and finds every night / weekend-day block that is shared between
+ * two or more people (a "split"):
+ *   weekday nights  = Mon-Thu run        weekend nights = Fri-Sun run        weekend days = Sat-Sun run
+ * and colours the cells of that block (date + the nights or weekends cell):
+ *   GREEN  - the split is MANDATED by fixed_availability: at least one person on the block cannot work the
+ *            whole of it because of their own limits
+ *              max_nights_in_row / max_weekend_nights_in_row / max_weekend_days_in_row
+ *              weekday_nights_allowed / weekend_nights_allowed
+ *   ORANGE - nobody on the block needed the split, so it was a balancing choice by the rota generator.
+ * Previous green / orange cells are cleared first, so you can re-run it after editing the rota. Cells with any
+ * other colour (e.g. the yellow public-holiday rows) are left alone.
+ *
+ * Run splitCheckHighlight() from the editor (Run button). The execution log lists every split and why.
+ * Every name here is prefixed "splitCheck", and there is no onOpen. To add a menu item, put this inside
+ * your existing onOpen():   .addItem('Highlight splits', 'splitCheckHighlight')
+ *
+ * Block boundaries follow the calendar (Mon-Thu, Fri-Sun, Sat-Sun), so a block cut off by the start or end of
+ * the rota is judged on the days that are there. A blank (unfilled) cell is not counted as a person.
+ */
+
+var SPLITCHECK_ROTA_SHEET = 'rota_output';
+var SPLITCHECK_FIXED_SHEET = 'fixed_availability';
+var SPLITCHECK_GREEN = '#93c47d';
+var SPLITCHECK_ORANGE = '#ffa500';
+var SPLITCHECK_DAYS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];   // index = JS getDay()
+
+// ------------------------------------------------------------------ entry point
+
+function splitCheckHighlight() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var rotaSh = ss.getSheetByName(SPLITCHECK_ROTA_SHEET), fixSh = ss.getSheetByName(SPLITCHECK_FIXED_SHEET);
+  if (!rotaSh) throw new Error('Sheet "' + SPLITCHECK_ROTA_SHEET + '" not found');
+  if (!fixSh) throw new Error('Sheet "' + SPLITCHECK_FIXED_SHEET + '" not found');
+  var rotaRange = rotaSh.getDataRange(), rota = rotaRange.getValues();
+  var res = splitCheckAnalyse_(rota, fixSh.getDataRange().getValues());
+
+  // clear earlier green / orange (only those colours, only in date / nights / weekends columns)
+  var nRows = rota.length;
+  [res.cols.date, res.cols.nights, res.cols.weekends].forEach(function (c) {
+    if (c < 0) return;
+    var rng = rotaSh.getRange(2, c + 1, nRows - 1, 1), bg = rng.getBackgrounds(), changed = false;
+    for (var i = 0; i < bg.length; i++) {
+      var v = String(bg[i][0]).toLowerCase();
+      if (v === SPLITCHECK_GREEN || v === SPLITCHECK_ORANGE) { bg[i][0] = '#ffffff'; changed = true; }
+    }
+    if (changed) rng.setBackgrounds(bg);
+  });
+
+  // colour the splits
+  res.splits.forEach(function (s) {
+    var colour = s.mandated ? SPLITCHECK_GREEN : SPLITCHECK_ORANGE;
+    var first = s.rows[0], last = s.rows[s.rows.length - 1];
+    [res.cols.date, s.col].forEach(function (c) {
+      if (c >= 0) rotaSh.getRange(first + 1, c + 1, last - first + 1, 1).setBackground(colour);
+    });
+  });
+
+  var nG = res.splits.filter(function (s) { return s.mandated; }).length, nO = res.splits.length - nG;
+  var lines = ['Split check: ' + res.splits.length + ' split block(s) out of ' + res.blocks + ' - ' + nG + ' mandated (green), ' + nO + ' balancing choice (orange).'];
+  res.splits.forEach(function (s) {
+    lines.push(' - ' + s.label + ' ' + s.from + (s.to !== s.from ? ' to ' + s.to : '') + ': ' + s.names.join(' / ') + ' - ' +
+               (s.mandated ? 'MANDATED: ' + s.reasons.join('; ') : 'not mandated (balancing choice)'));
+  });
+  res.warnings.forEach(function (w) { lines.push('Warning: ' + w); });
+  lines.forEach(function (l) { Logger.log(l); });
+  SpreadsheetApp.getActive().toast(lines[0], 'Splits', 8);
+}
+
+// ------------------------------------------------------------------ analysis (no spreadsheet calls)
+
+function splitCheckAnalyse_(rota, fixed) {
+  var warnings = [];
+  var hdr = rota[0].map(function (h) { return String(h).trim().toLowerCase(); });
+  var cols = { date: hdr.indexOf('date'), dotw: hdr.indexOf('dotw'), nights: hdr.indexOf('nights'), weekends: hdr.indexOf('weekends') };
+  if (cols.nights < 0 && cols.weekends < 0) throw new Error('rota_output has neither a "nights" nor a "weekends" column, so there is nothing to check');   // a shift that is off has no column
+  if (cols.date < 0 && cols.dotw < 0) throw new Error('rota_output needs a "date" or "DOTW" column');
+
+  // staff limits
+  var fh = fixed[0].map(function (h) { return String(h).trim(); }), fc = {};
+  fh.forEach(function (h, j) { if (h !== '' && !fc.hasOwnProperty(h)) fc[h] = j; });
+  if (fc['staff_name'] === undefined) throw new Error('fixed_availability needs a "staff_name" column');
+  var staff = {};
+  for (var r = 1; r < fixed.length; r++) {
+    var nm = String(fixed[r][fc['staff_name']]).trim();
+    if (nm === '') continue;
+    var num = function (col) { var v = fc[col] === undefined ? '' : fixed[r][fc[col]]; return (v === '' || v === null || isNaN(Number(v))) ? NaN : Number(v); };
+    staff[nm.toLowerCase()] = {
+      name: nm, maxNights: num('max_nights_in_row'), maxWkNights: num('max_weekend_nights_in_row'), maxWdays: num('max_weekend_days_in_row'),
+      wdAllowed: splitCheckParseDays_(fc['weekday_nights_allowed'] === undefined ? '' : fixed[r][fc['weekday_nights_allowed']], nm, warnings),
+      wkAllowed: splitCheckParseDays_(fc['weekend_nights_allowed'] === undefined ? '' : fixed[r][fc['weekend_nights_allowed']], nm, warnings)
+    };
+  }
+
+  // day of week per row: 1=Mon .. 7=Sun
+  var rows = [];
+  for (var i = 1; i < rota.length; i++) {
+    var dw = 0, dv = cols.date >= 0 ? rota[i][cols.date] : '';
+    if (dv instanceof Date) dw = dv.getDay() === 0 ? 7 : dv.getDay();
+    else if (cols.dotw >= 0) { var k = SPLITCHECK_DAYS.indexOf(String(rota[i][cols.dotw]).trim().toLowerCase().slice(0, 3)); dw = k < 0 ? 0 : (k === 0 ? 7 : k); }
+    if (!dw) continue;
+    var show = dv instanceof Date ? Utilities.formatDate(dv, Session.getScriptTimeZone(), 'd MMM yyyy') : String(dv);
+    rows.push({ idx: i, dow: dw, date: show, nights: cols.nights >= 0 ? String(rota[i][cols.nights]).trim() : '', weekends: cols.weekends >= 0 ? String(rota[i][cols.weekends]).trim() : '' });
+  }
+
+  var specs = [
+    { label: 'weekday nights', col: cols.nights, field: 'nights', kind: 'wd', set: [1, 2, 3, 4] },
+    { label: 'weekend nights', col: cols.nights, field: 'nights', kind: 'wk', set: [5, 6, 7] },
+    { label: 'weekend days', col: cols.weekends, field: 'weekends', kind: 'days', set: [6, 7] }
+  ];
+  var splits = [], blocks = 0;
+  specs.filter(function (sp) { return sp.col >= 0; }).forEach(function (sp) {
+    var cur = null, flush = function () {
+      if (!cur) return;
+      blocks++;
+      var names = [], seen = {};
+      cur.forEach(function (x) { var v = x[sp.field]; if (v !== '' && !seen[v.toLowerCase()]) { seen[v.toLowerCase()] = 1; names.push(v); } });
+      if (names.length > 1) {
+        var reasons = [], len = cur.length;
+        names.forEach(function (n) {
+          var st = staff[n.toLowerCase()];
+          if (!st) { warnings.push('"' + n + '" is not in fixed_availability, so cannot judge ' + sp.label + ' ' + cur[0].date); return; }
+          if (sp.kind === 'days') {
+            if (!isNaN(st.maxWdays) && len > st.maxWdays) reasons.push(n + ' max_weekend_days_in_row = ' + st.maxWdays);
+          } else {
+            var al = sp.kind === 'wd' ? st.wdAllowed : st.wkAllowed;
+            if (al.length && !cur.every(function (x) { return al.indexOf(x.dow) >= 0; })) reasons.push(n + ' not allowed every ' + sp.label.replace(' nights', '') + ' night of this block');
+            var lim = (sp.kind === 'wk' && !isNaN(st.maxWkNights)) ? st.maxWkNights : st.maxNights;
+            if (!isNaN(lim) && len > lim) reasons.push(n + ' ' + (sp.kind === 'wk' && !isNaN(st.maxWkNights) ? 'max_weekend_nights_in_row' : 'max_nights_in_row') + ' = ' + lim);
+          }
+        });
+        splits.push({ label: sp.label, col: sp.col, rows: cur.map(function (x) { return x.idx; }), from: cur[0].date, to: cur[cur.length - 1].date,
+                      names: names, mandated: reasons.length > 0, reasons: reasons });
+      }
+      cur = null;
+    };
+    var prev = null;
+    rows.forEach(function (x) {
+      var inSet = sp.set.indexOf(x.dow) >= 0;
+      // a new block starts when the day of week goes back to the start of the set (or the run is broken)
+      if (!inSet) { flush(); prev = null; return; }
+      if (cur && (x.dow <= prev || x.idx !== cur[cur.length - 1].idx + 1)) flush();
+      if (!cur) cur = [];
+      cur.push(x); prev = x.dow;
+    });
+    flush();
+  });
+  splits.sort(function (a, b) { return a.rows[0] - b.rows[0]; });
+  return { splits: splits, blocks: blocks, cols: cols, warnings: warnings };
+}
+
+function splitCheckParseDays_(x, name, warnings) {
+  if (x === '' || x === null || x === undefined) return [];
+  var out = [];
+  String(x).split(/[,;\/+\s]+/).forEach(function (t) {
+    t = t.trim().toLowerCase().slice(0, 3);
+    if (t === '') return;
+    var k = SPLITCHECK_DAYS.indexOf(t);
+    if (k < 0) { warnings.push('could not read weekday "' + t + '" for ' + name); return; }
+    var d = k === 0 ? 7 : k;
+    if (out.indexOf(d) < 0) out.push(d);
+  });
+  return out;
+}
